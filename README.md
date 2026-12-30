@@ -87,6 +87,37 @@ dist/
   <package>-v<version>-x86_64-unknown-linux-musl.json
 ```
 
+## Multi-Architecture Packaging
+
+Build or package multiple Linux musl targets (including `aarch64-unknown-linux-musl`)
+and emit a unified `<package>-v<version>-release.json` manifest:
+
+```rust
+fn main() -> Result<(), String> {
+    let config = linux_packager::ReleaseConfig::current_dir()?;
+    let output = linux_packager::release_linux_targets(
+        &config,
+        linux_packager::SUPPORTED_LINUX_MUSL_TARGETS,
+    )?;
+
+    println!("Unified manifest: {}", output.manifest_path.display());
+    Ok(())
+}
+```
+
+Use `package_linux_targets` when the per-target binaries are already built.
+Each target emits its own archive, `.sha256` checksum, and per-target `.json` manifest,
+and the unified manifest aggregates every target entry.
+
+## Verification & Release
+
+GitHub Actions CI (`.github/workflows/ci.yml`) runs:
+
+- `cargo fmt --all -- --check`
+- `cargo clippy --all-targets -- -D warnings`
+- `cargo test --all-targets` on Linux, macOS, and Windows
+- `cargo check --lib --target` for `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl`
+
 ## File Upload
 
 Add host upload settings to the calling project's `linux-packager.toml`:
