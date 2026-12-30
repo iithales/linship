@@ -287,6 +287,46 @@ fn write_manifest(
     })
 }
 
+pub(crate) fn write_unified_manifest(
+    config: &ReleaseConfig,
+    metadata: &ProjectMetadata,
+    releases: &[crate::release::ReleaseOutput],
+) -> Result<PathBuf, String> {
+    let manifest_path = config.dist_dir.join(format!(
+        "{}-v{}-release.json",
+        metadata.package_name, metadata.version
+    ));
+
+    let mut targets = Vec::with_capacity(releases.len());
+    for release in releases {
+        targets.push(json!({
+            "target": release.build.target,
+            "profile": release.build.profile,
+            "binary": release.build.binary_name,
+            "archive": file_name(&release.package.archive_path)?,
+            "checksum": file_name(&release.package.checksum_path)?,
+            "manifest": file_name(&release.package.manifest_path)?,
+            "sha256": release.package.sha256,
+        }));
+    }
+
+    let manifest = json!({
+        "package": metadata.package_name,
+        "version": metadata.version,
+        "profile": RELEASE_PROFILE,
+        "targets": targets,
+    });
+    let rendered = serde_json::to_string_pretty(&manifest)
+        .map_err(|error| format!("failed to render unified release manifest: {error}"))?;
+    fs::write(&manifest_path, format!("{rendered}\n")).map_err(|error| {
+        format!(
+            "failed to write unified release manifest {}: {error}",
+            manifest_path.display()
+        )
+    })?;
+    Ok(manifest_path)
+}
+
 fn release_name(metadata: &ProjectMetadata, config: &ReleaseConfig) -> String {
     format!(
         "{}-v{}-{}",
@@ -310,4 +350,73 @@ struct StagedFile {
     archive_path: String,
     manifest_path: String,
     mode: u32,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{LINUX_MUSL_AARCH64_TARGET, LINUX_MUSL_X86_64_TARGET};
+
+    fn unique_temp_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "linux-packager-test-{label}-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    #[test]
+    fn packages_multiple_targets_and_writes_unified_manifest() {
+        let root = unique_temp_dir("multi-arch");
+        let dist_dir = root.join("dist");
+        fs::write(root.join("README.md"), "# demo\n").expect("write README");
+
+        let metadata = ProjectMetadata {
+            package_name: "demo-app".to_string(),
+            version: "0.2.0".to_string(),
+            binary_name: "demo-app".to_string(),
+            target_directory: root.join("target"),
+        };
+
+        let mut releases = Vec::new();
+        for target in [LINUX_MUSL_X86_64_TARGET, LINUX_MUSL_AARCH64_TARGET] {
+            let bin_dir = metadata.target_directory.join(target).join(RELEASE_PROFILE);
+            fs::create_dir_all(&bin_dir).expect("create bin dir");
+            let bin_path = bin_dir.join(&metadata.binary_name);
+            fs::write(&bin_path, format!("binary-{target}")).expect("write binary");
+
+            let config = ReleaseConfig::new(&root)
+                .with_target(target)
+                .with_dist_dir(&dist_dir);
+            let build = BuildOutput {
+                target: target.to_string(),
+                profile: RELEASE_PROFILE.to_string(),
+                binary_name: metadata.binary_name.clone(),
+                binary_path: bin_path,
+            };
+            let package = create_linux_package(&config, &metadata, &build).expect("package");
+            assert!(package.archive_path.is_file());
+            assert!(package.checksum_path.is_file());
+            assert!(package.manifest_path.is_file());
+            releases.push(crate::release::ReleaseOutput { build, package });
+        }
+
+        let base_config = ReleaseConfig::new(&root).with_dist_dir(&dist_dir);
+        let unified_path =
+            write_unified_manifest(&base_config, &metadata, &releases).expect("unified manifest");
+        let unified_raw = fs::read_to_string(&unified_path).expect("read unified manifest");
+        let unified: serde_json::Value =
+            serde_json::from_str(&unified_raw).expect("parse unified manifest");
+
+        assert_eq!(unified["package"], "demo-app");
+        assert_eq!(unified["version"], "0.2.0");
+        let targets = unified["targets"].as_array().expect("targets array");
+        assert_eq!(targets.len(), 2);
+        assert_eq!(targets[0]["target"], LINUX_MUSL_X86_64_TARGET);
+        assert_eq!(targets[1]["target"], LINUX_MUSL_AARCH64_TARGET);
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

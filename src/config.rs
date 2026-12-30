@@ -2,7 +2,18 @@ use std::env;
 use std::path::PathBuf;
 
 pub const LINUX_MUSL_TARGET: &str = "x86_64-unknown-linux-musl";
+pub const LINUX_MUSL_X86_64_TARGET: &str = "x86_64-unknown-linux-musl";
+pub const LINUX_MUSL_AARCH64_TARGET: &str = "aarch64-unknown-linux-musl";
+pub const SUPPORTED_LINUX_MUSL_TARGETS: &[&str] =
+    &[LINUX_MUSL_X86_64_TARGET, LINUX_MUSL_AARCH64_TARGET];
 pub const RELEASE_PROFILE: &str = "release";
+
+pub fn default_linux_musl_targets() -> Vec<String> {
+    SUPPORTED_LINUX_MUSL_TARGETS
+        .iter()
+        .map(|target| (*target).to_string())
+        .collect()
+}
 
 #[derive(Clone, Debug)]
 pub struct BuildConfig {
@@ -22,6 +33,11 @@ impl BuildConfig {
         let project_root =
             env::current_dir().map_err(|error| format!("failed to read current dir: {error}"))?;
         Ok(Self::new(project_root))
+    }
+
+    pub fn with_target(mut self, target: impl Into<String>) -> Self {
+        self.target = target.into();
+        self
     }
 }
 
@@ -63,6 +79,11 @@ impl ReleaseConfig {
             project_root: self.project_root.clone(),
             target: self.target.clone(),
         }
+    }
+
+    pub fn with_target(mut self, target: impl Into<String>) -> Self {
+        self.target = target.into();
+        self
     }
 
     pub fn with_dist_dir(mut self, dist_dir: impl Into<PathBuf>) -> Self {

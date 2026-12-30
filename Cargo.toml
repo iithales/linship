@@ -2,6 +2,15 @@
 name = "linux-packager"
 version = "0.1.0"
 edition = "2024"
+description = "Reusable Rust library for building, packaging, and uploading Linux musl release artifacts from Windows, Linux, or macOS."
+license = "MIT"
+repository = "https://github.com/iithales/linux-packager"
+homepage = "https://github.com/iithales/linux-packager"
+documentation = "https://docs.rs/linux-packager"
+readme = "README.md"
+keywords = ["linux", "musl", "packaging", "cross-compile", "zigbuild"]
+categories = ["development-tools::build-utils", "development-tools::cargo-plugins"]
+exclude = [".github/*", "dist/*"]
 
 [dependencies]
 flate2 = "1"
