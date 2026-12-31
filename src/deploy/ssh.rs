@@ -3,9 +3,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use russh::client::{self, AuthResult, Config, Handle, Handler};
+use russh::client::{self, AuthResult, Config, Handle, Handler, KeyboardInteractiveAuthResponse};
+use russh::keys::agent::client::AgentClient;
 use russh::keys::{PrivateKeyWithHashAlg, PublicKey, load_secret_key};
 use russh::{Disconnect, Preferred};
+use zeroize::Zeroizing;
 
 use crate::deploy::config::{HostKeyPolicy, LinshipConfig, ResolvedHop};
 use crate::deploy::known_hosts::{default_known_hosts_path, user_home_dir, verify_host_key};
@@ -16,6 +18,7 @@ pub struct SshConnectOptions {
     pub connect_timeout: Duration,
     pub inactivity_timeout: Duration,
     pub interactive_password: bool,
+    pub use_ssh_agent: bool,
 }
 
 impl Default for SshConnectOptions {
@@ -25,6 +28,7 @@ impl Default for SshConnectOptions {
             connect_timeout: Duration::from_secs(20),
             inactivity_timeout: Duration::from_secs(60),
             interactive_password: true,
+            use_ssh_agent: true,
         }
     }
 }
@@ -284,40 +288,46 @@ async fn authenticate_hop(
 ) -> Result<(), String> {
     let mut attempted = Vec::new();
 
-    // 1. Explicit identity_file
+    // 1. Explicit identity_file (with optional passphrase_env or interactive passphrase prompt)
     if let Some(identity) = &hop.config.identity_file {
         let key_path = resolve_key_path(identity, base_dir);
         let passphrase = hop
             .config
-            .resolve_passphrase_with(|name| env::var(name).ok())?;
+            .resolve_passphrase_with(|name| env::var(name).ok())?
+            .map(Zeroizing::new);
         attempted.push(format!("identity_file({})", key_path.display()));
-        if try_publickey_auth(session, &hop.user, &key_path, passphrase.as_deref()).await? {
+        if try_publickey_auth(
+            session,
+            &hop.user,
+            &key_path,
+            passphrase,
+            options.interactive_password,
+        )
+        .await?
+        {
             return Ok(());
         }
     }
 
-    // 2. Configured password (password_env or inline password)
+    // 2. Configured password (password_env or inline password), with keyboard-interactive fallback
     if let Some(password) = hop
         .config
         .resolve_password_with(|name| env::var(name).ok())?
+        .map(Zeroizing::new)
     {
+        if hop.config.uses_inline_password() {
+            eprintln!(
+                "linship: warning: host `{}` uses inline plaintext `password` in linship.toml; prefer `identity_file`, `password_env`, or `prompt_password`",
+                hop.name
+            );
+        }
         attempted.push("password".to_string());
-        let result = session
-            .authenticate_password(hop.user.clone(), password)
-            .await
-            .map_err(|error| {
-                format!(
-                    "password authentication error for `{}` ({}): {error}",
-                    hop.name,
-                    hop.endpoint()
-                )
-            })?;
-        if auth_succeeded(&result) {
+        if try_password_or_kbd_interactive(session, hop, &password, &mut attempted).await? {
             return Ok(());
         }
     }
 
-    // 3. Explicit interactive password prompt
+    // 3. Explicit interactive password prompt (non-blocking on Tokio worker threads)
     if hop.config.prompt_password {
         if !options.interactive_password {
             return Err(format!(
@@ -326,32 +336,33 @@ async fn authenticate_hop(
             ));
         }
         let prompt = format!("SSH password for {} ({}): ", hop.name, hop.endpoint());
-        let password = rpassword::prompt_password(prompt)
+        let password = prompt_secret_nonblocking(prompt)
+            .await
             .map_err(|error| format!("failed to read SSH password for `{}`: {error}", hop.name))?;
         attempted.push("prompt-password".to_string());
-        let result = session
-            .authenticate_password(hop.user.clone(), password)
-            .await
-            .map_err(|error| {
-                format!(
-                    "password authentication error for `{}` ({}): {error}",
-                    hop.name,
-                    hop.endpoint()
-                )
-            })?;
-        if auth_succeeded(&result) {
+        if try_password_or_kbd_interactive(session, hop, &password, &mut attempted).await? {
             return Ok(());
         }
     }
 
-    // 4. Default ~/.ssh keys when no explicit identity_file was provided
+    // 4. SSH agent keys (when no explicit identity_file was provided)
+    if hop.config.identity_file.is_none()
+        && options.use_ssh_agent
+        && try_ssh_agent_auth(session, &hop.user, &mut attempted).await
+    {
+        return Ok(());
+    }
+
+    // 5. Default ~/.ssh keys when no explicit identity_file was provided
     if hop.config.identity_file.is_none() {
         for default_key in default_ssh_key_paths() {
             if !default_key.is_file() {
                 continue;
             }
             attempted.push(format!("default-key({})", default_key.display()));
-            if let Ok(true) = try_publickey_auth(session, &hop.user, &default_key, None).await {
+            if let Ok(true) =
+                try_publickey_auth(session, &hop.user, &default_key, None, false).await
+            {
                 return Ok(());
             }
         }
@@ -369,24 +380,200 @@ async fn authenticate_hop(
     ))
 }
 
+async fn try_password_or_kbd_interactive(
+    session: &mut Handle<SshHandler>,
+    hop: &ResolvedHop,
+    password: &Zeroizing<String>,
+    attempted: &mut Vec<String>,
+) -> Result<bool, String> {
+    let result = session
+        .authenticate_password(hop.user.clone(), password.as_str())
+        .await
+        .map_err(|error| {
+            format!(
+                "password authentication error for `{}` ({}): {error}",
+                hop.name,
+                hop.endpoint()
+            )
+        })?;
+    if auth_succeeded(&result) {
+        return Ok(true);
+    }
+
+    attempted.push("keyboard-interactive".to_string());
+    try_keyboard_interactive_with_password(session, hop, password).await
+}
+
+async fn try_keyboard_interactive_with_password(
+    session: &mut Handle<SshHandler>,
+    hop: &ResolvedHop,
+    password: &Zeroizing<String>,
+) -> Result<bool, String> {
+    const MAX_ROUNDS: usize = 5;
+
+    let mut reply = match session
+        .authenticate_keyboard_interactive_start(hop.user.clone(), None)
+        .await
+    {
+        Ok(reply) => reply,
+        Err(error) => {
+            return Err(format!(
+                "keyboard-interactive authentication error for `{}` ({}): {error}",
+                hop.name,
+                hop.endpoint()
+            ));
+        }
+    };
+
+    for _ in 0..MAX_ROUNDS {
+        match reply {
+            KeyboardInteractiveAuthResponse::Success => return Ok(true),
+            KeyboardInteractiveAuthResponse::Failure { .. } => return Ok(false),
+            KeyboardInteractiveAuthResponse::InfoRequest { prompts, .. } => {
+                let responses: Vec<String> = prompts
+                    .iter()
+                    .map(|_| password.as_str().to_string())
+                    .collect();
+                reply = session
+                    .authenticate_keyboard_interactive_respond(responses)
+                    .await
+                    .map_err(|error| {
+                        format!(
+                            "keyboard-interactive response error for `{}` ({}): {error}",
+                            hop.name,
+                            hop.endpoint()
+                        )
+                    })?;
+            }
+        }
+    }
+
+    Ok(false)
+}
+
+async fn try_ssh_agent_auth(
+    session: &mut Handle<SshHandler>,
+    user: &str,
+    attempted: &mut Vec<String>,
+) -> bool {
+    #[cfg(unix)]
+    {
+        let Ok(mut agent) = AgentClient::connect_env().await else {
+            return false;
+        };
+        authenticate_with_agent(session, user, &mut agent, attempted).await
+    }
+
+    #[cfg(windows)]
+    {
+        let Ok(mut agent) = AgentClient::connect_named_pipe(r"\\.\pipe\openssh-ssh-agent").await
+        else {
+            return false;
+        };
+        authenticate_with_agent(session, user, &mut agent, attempted).await
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (session, user, attempted);
+        false
+    }
+}
+
+#[cfg(any(unix, windows))]
+async fn authenticate_with_agent<S>(
+    session: &mut Handle<SshHandler>,
+    user: &str,
+    agent: &mut AgentClient<S>,
+    attempted: &mut Vec<String>,
+) -> bool
+where
+    S: russh::keys::agent::client::AgentStream + Send + Unpin + 'static,
+{
+    let Ok(identities) = agent.request_identities().await else {
+        return false;
+    };
+    if identities.is_empty() {
+        return false;
+    }
+
+    attempted.push(format!("ssh-agent({} key(s))", identities.len()));
+    let best_rsa_hash = session
+        .best_supported_rsa_hash()
+        .await
+        .ok()
+        .flatten()
+        .flatten();
+
+    for key in identities {
+        let hash_alg = if key.algorithm().is_rsa() {
+            best_rsa_hash
+        } else {
+            None
+        };
+        if let Ok(result) = session
+            .authenticate_publickey_with(user, key, hash_alg, agent)
+            .await
+            && auth_succeeded(&result)
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
+async fn prompt_secret_nonblocking(prompt: String) -> Result<Zeroizing<String>, String> {
+    tokio::task::spawn_blocking(move || rpassword::prompt_password(prompt))
+        .await
+        .map_err(|error| format!("password prompt task failed: {error}"))?
+        .map(Zeroizing::new)
+        .map_err(|error| error.to_string())
+}
+
 async fn try_publickey_auth(
     session: &mut Handle<SshHandler>,
     user: &str,
     key_path: &Path,
-    passphrase: Option<&str>,
+    passphrase: Option<Zeroizing<String>>,
+    allow_passphrase_prompt: bool,
 ) -> Result<bool, String> {
-    let key_pair = load_secret_key(key_path, passphrase).map_err(|error| {
-        format!(
-            "failed to load SSH private key {}: {error}",
-            key_path.display()
-        )
-    })?;
+    let key_pair = match load_secret_key(key_path, passphrase.as_deref().map(String::as_str)) {
+        Ok(key) => key,
+        Err(russh::keys::Error::KeyIsEncrypted)
+            if passphrase.is_none() && allow_passphrase_prompt =>
+        {
+            let prompt = format!("Passphrase for SSH key {}: ", key_path.display());
+            let entered = prompt_secret_nonblocking(prompt).await.map_err(|error| {
+                format!(
+                    "failed to read passphrase for SSH key {}: {error}",
+                    key_path.display()
+                )
+            })?;
+            load_secret_key(key_path, Some(entered.as_str())).map_err(|error| {
+                format!(
+                    "failed to load encrypted SSH private key {}: {error}",
+                    key_path.display()
+                )
+            })?
+        }
+        Err(error) => {
+            return Err(format!(
+                "failed to load SSH private key {}: {error}",
+                key_path.display()
+            ));
+        }
+    };
 
-    let hash_alg = session
-        .best_supported_rsa_hash()
-        .await
-        .map_err(|error| format!("failed to query server RSA hash support: {error}"))?
-        .flatten();
+    let hash_alg = if key_pair.algorithm().is_rsa() {
+        session
+            .best_supported_rsa_hash()
+            .await
+            .map_err(|error| format!("failed to query server RSA hash support: {error}"))?
+            .flatten()
+    } else {
+        None
+    };
 
     let auth = session
         .authenticate_publickey(
@@ -456,6 +643,7 @@ mod tests {
     struct MockSshServer {
         expected_user: String,
         expected_password: Option<String>,
+        kbd_interactive_password: Option<String>,
         expected_pubkey: Option<PublicKey>,
         allow_forwarding: bool,
     }
@@ -479,6 +667,41 @@ mod tests {
                     proceed_with_methods: None,
                     partial_success: false,
                 })
+            }
+        }
+
+        async fn auth_keyboard_interactive<'a>(
+            &'a mut self,
+            user: &str,
+            _submethods: &str,
+            response: Option<server::Response<'a>>,
+        ) -> Result<Auth, Self::Error> {
+            let Some(expected) = &self.kbd_interactive_password else {
+                return Ok(Auth::reject());
+            };
+            if user != self.expected_user {
+                return Ok(Auth::reject());
+            }
+
+            match response {
+                None => Ok(Auth::Partial {
+                    name: std::borrow::Cow::Borrowed("PAM"),
+                    instructions: std::borrow::Cow::Borrowed(""),
+                    prompts: std::borrow::Cow::Borrowed(&[(
+                        std::borrow::Cow::Borrowed("Password: "),
+                        false,
+                    )]),
+                }),
+                Some(mut resp) => {
+                    let entered = resp
+                        .next()
+                        .and_then(|bytes| String::from_utf8(bytes.to_vec()).ok());
+                    if entered.as_deref() == Some(expected.as_str()) {
+                        Ok(Auth::Accept)
+                    } else {
+                        Ok(Auth::reject())
+                    }
+                }
             }
         }
 
@@ -588,6 +811,7 @@ mod tests {
         let port = spawn_mock_server(MockSshServer {
             expected_user: "deploy".to_string(),
             expected_password: Some("s3cr3t".to_string()),
+            kbd_interactive_password: None,
             expected_pubkey: None,
             allow_forwarding: false,
         })
@@ -611,6 +835,7 @@ host_key_checking = "accept-new"
         let options = SshConnectOptions {
             known_hosts_path: Some(kh_path.clone()),
             interactive_password: false,
+            use_ssh_agent: false,
             ..SshConnectOptions::default()
         };
 
@@ -656,6 +881,7 @@ host_key_checking = "strict"
         let port = spawn_mock_server(MockSshServer {
             expected_user: "ops".to_string(),
             expected_password: None,
+            kbd_interactive_password: None,
             expected_pubkey: Some(client_key.public_key().clone()),
             allow_forwarding: false,
         })
@@ -679,6 +905,7 @@ host_key_checking = "accept-new"
         let options = SshConnectOptions {
             known_hosts_path: Some(kh_path),
             interactive_password: false,
+            use_ssh_agent: false,
             ..SshConnectOptions::default()
         };
 
@@ -703,6 +930,7 @@ host_key_checking = "accept-new"
         let jump_a_port = spawn_mock_server(MockSshServer {
             expected_user: "jumpa".to_string(),
             expected_password: Some("pass-a".to_string()),
+            kbd_interactive_password: None,
             expected_pubkey: None,
             allow_forwarding: true,
         })
@@ -711,6 +939,7 @@ host_key_checking = "accept-new"
         let jump_b_port = spawn_mock_server(MockSshServer {
             expected_user: "jumpb".to_string(),
             expected_password: None,
+            kbd_interactive_password: None,
             expected_pubkey: Some(jump_b_key.public_key().clone()),
             allow_forwarding: true,
         })
@@ -719,6 +948,7 @@ host_key_checking = "accept-new"
         let target_port = spawn_mock_server(MockSshServer {
             expected_user: "deploy".to_string(),
             expected_password: Some("pass-target".to_string()),
+            kbd_interactive_password: None,
             expected_pubkey: None,
             allow_forwarding: false,
         })
@@ -755,6 +985,7 @@ proxy_jump = "jump-b"
         let options = SshConnectOptions {
             known_hosts_path: Some(kh_path),
             interactive_password: false,
+            use_ssh_agent: false,
             ..SshConnectOptions::default()
         };
 
@@ -762,6 +993,132 @@ proxy_jump = "jump-b"
         assert_eq!(conn.jump_sessions.len(), 2);
         conn.close().await.unwrap();
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn falls_back_to_keyboard_interactive_when_password_auth_is_rejected() {
+        let dir = temp_dir("kbd-interactive");
+        let kh_path = dir.join("known_hosts");
+
+        let port = spawn_mock_server(MockSshServer {
+            expected_user: "pamuser".to_string(),
+            expected_password: None,
+            kbd_interactive_password: Some("pam-secret".to_string()),
+            expected_pubkey: None,
+            allow_forwarding: false,
+        })
+        .await;
+
+        let config = LinshipConfig::parse_str(
+            &format!(
+                r#"
+[hosts.pam]
+host = "127.0.0.1"
+port = {port}
+user = "pamuser"
+password = "pam-secret"
+host_key_checking = "accept-new"
+"#
+            ),
+            dir.clone(),
+        )
+        .unwrap();
+
+        let options = SshConnectOptions {
+            known_hosts_path: Some(kh_path),
+            interactive_password: false,
+            use_ssh_agent: false,
+            ..SshConnectOptions::default()
+        };
+
+        let conn = connect_host(&config, "pam", &options).await.unwrap();
+        conn.close().await.unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn handles_encrypted_private_key_with_and_without_passphrase() {
+        let dir = temp_dir("encrypted-key");
+        let kh_path = dir.join("known_hosts");
+        let raw_key = PrivateKey::random(&mut OsRng, Algorithm::Ed25519).unwrap();
+        let pubkey = raw_key.public_key().clone();
+        let encrypted_key = raw_key.encrypt(&mut OsRng, "my-key-passphrase").unwrap();
+        let key_path = dir.join("id_ed25519_enc");
+        fs::write(
+            &key_path,
+            encrypted_key.to_openssh(LineEnding::LF).unwrap().as_str(),
+        )
+        .unwrap();
+
+        let port = spawn_mock_server(MockSshServer {
+            expected_user: "ops".to_string(),
+            expected_password: None,
+            kbd_interactive_password: None,
+            expected_pubkey: Some(pubkey),
+            allow_forwarding: false,
+        })
+        .await;
+
+        let options = SshConnectOptions {
+            known_hosts_path: Some(kh_path),
+            interactive_password: false,
+            use_ssh_agent: false,
+            ..SshConnectOptions::default()
+        };
+
+        // Without passphrase_env and with interactive_password disabled, loading fails cleanly
+        let no_pass_cfg = LinshipConfig::parse_str(
+            &format!(
+                r#"
+[hosts.target]
+host = "127.0.0.1"
+port = {port}
+user = "ops"
+identity_file = "id_ed25519_enc"
+host_key_checking = "accept-new"
+"#
+            ),
+            dir.clone(),
+        )
+        .unwrap();
+        let err = connect_host(&no_pass_cfg, "target", &options)
+            .await
+            .err()
+            .expect("expected encrypted key failure without passphrase");
+        assert!(err.contains("failed to load SSH private key"));
+
+        // With passphrase_env set, authentication succeeds
+        let env_var = format!("LINSHIP_TEST_KEY_PASS_{}", std::process::id());
+        // SAFETY: unique test-scoped env var name containing PID
+        unsafe {
+            std::env::set_var(&env_var, "my-key-passphrase");
+        }
+        let with_pass_cfg = LinshipConfig::parse_str(
+            &format!(
+                r#"
+[hosts.target]
+host = "127.0.0.1"
+port = {port}
+user = "ops"
+identity_file = "id_ed25519_enc"
+passphrase_env = "{env_var}"
+host_key_checking = "accept-new"
+"#
+            ),
+            dir.clone(),
+        )
+        .unwrap();
+
+        let conn = connect_host(&with_pass_cfg, "target", &options)
+            .await
+            .unwrap();
+        conn.close().await.unwrap();
+
+        unsafe {
+            std::env::remove_var(&env_var);
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

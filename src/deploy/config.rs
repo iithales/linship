@@ -175,6 +175,15 @@ impl DeployHostConfig {
         Ok(None)
     }
 
+    pub fn uses_inline_password(&self) -> bool {
+        let has_env = self
+            .password_env
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|v| !v.is_empty());
+        !has_env && self.password.as_deref().is_some_and(|p| !p.is_empty())
+    }
+
     pub fn resolve_passphrase_with<F>(&self, lookup_env: F) -> Result<Option<String>, String>
     where
         F: Fn(&str) -> Option<String>,
