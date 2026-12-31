@@ -1,186 +1,165 @@
-# linux-packager
+# linship
 
-Reusable Rust library for building and packaging Linux musl release artifacts
-from Windows, Linux, or macOS.
+Cross-platform CLI for **building**, **packaging**, and **shipping** Linux `musl`
+binaries from **Windows**, **Linux**, or **macOS** — with zero changes required in
+your project's `Cargo.toml` and zero external SSH tools (`plink`/`sshpass`/WSL2).
 
-## build.rs
+## Highlights
 
-```toml
-[build-dependencies]
-linux-packager = { path = "../linux-packager" }
+- **Identical workflow on Windows, Linux, and macOS**: cross-compiles Linux `musl`
+  targets natively using [`cargo-zigbuild`](https://github.com/rust-cross/cargo-zigbuild)
+  (or optional Docker-based [`cross`](https://github.com/cross-rs/cross)).
+- **Streaming release packaging**: writes `.tar.gz`, `.tar.gz.sha256` (hashed inline
+  in a single pass), per-target `.json`, and multi-architecture `-release.json`
+  manifests without leaving behind staging directories.
+- **Native Rust SSH/SFTP deployment (`russh` + `russh-sftp`)**:
+  - Arbitrary multi-hop jump host chains (`proxy_jump` / `proxy_jumps`).
+  - Supports SSH private keys (`identity_file`, default `~/.ssh/id_*`), environment
+    passwords (`password_env`), and interactive prompts (`prompt_password`) on both
+    jump hosts and target servers.
+  - Proper OpenSSH `~/.ssh/known_hosts` verification (`strict`, `accept-new`, or
+    explicit `insecure`).
+  - Pure SFTP uploads with recursive directory creation and executable permission
+    preservation — no remote shell quoting or external `ssh`/`scp` binaries needed.
+
+## Installation
+
+Install `linship` from source:
+
+```bash
+cargo install --path .
 ```
 
-```rust
-fn main() {
-    linux_packager::build_rs_auto().expect("Linux package build failed");
-}
+You can invoke it either directly as `linship <command>` or as a Cargo subcommand
+(`cargo linship <command>`).
+
+### Cross-compilation Prerequisites
+
+Install Zig and `cargo-zigbuild` once on your machine (Windows, Linux, or macOS):
+
+```bash
+# 1. Install cargo-zigbuild
+cargo install --locked cargo-zigbuild
+
+# 2. Install Zig
+# Windows: winget install zig.zig   (or: scoop install zig)
+# macOS:   brew install zig
+# Linux:   use your distro package manager or https://ziglang.org/download/
 ```
 
-`build_rs_auto` only triggers on `cargo build --release`. It skips debug builds,
-the Linux musl target build itself, and runs disabled when
-`XBUILD_DISABLE_BUILD_RS=1`.
+`linship` automatically runs `rustup target add <target>` when needed.
+If a project has complex Linux-only C dependencies, install `cross`
+(`cargo install --locked cross`, requires Docker or Podman) and pass
+`--backend cross`.
 
-Use `release_rs_auto` when `cargo build --release` should also create a release
-package under `dist/`.
+## Quick Start
 
-```rust
-fn main() {
-    linux_packager::release_rs_auto().expect("Linux release failed");
-}
+In any Rust project directory:
+
+```bash
+# 1. Create a starter linship.toml
+linship init
+
+# 2. Cross-compile x86_64-unknown-linux-musl (or aarch64-unknown-linux-musl)
+linship build
+linship build --target aarch64-unknown-linux-musl
+
+# 3. Package an already-built binary into dist/
+linship package
+
+# 4. Preview upload routes and destinations (no network calls, secrets redacted)
+linship upload --dry-run
+
+# 5. Build, package, and upload in one command
+linship release --upload
 ```
 
-## Library API
+## CLI Commands
 
-Build the Linux executable only:
+| Command | Description |
+| :--- | :--- |
+| `linship init [--path <file>] [--force]` | Scaffold a commented `linship.toml`. |
+| `linship build [--target <triple>] [--backend zigbuild\|cross]` | Cross-compile a Linux `musl` binary. |
+| `linship package [--target <triple>] [--dist-dir <dir>] [--bin <name>] [--include <path>]` | Stream binary and docs/config files into `.tar.gz` + `.sha256` + `.json`. |
+| `linship upload [--config <file>] [--file <path>] [--remote-dir <dir>] [--dry-run] [hosts...]` | Upload files over native SSH/SFTP (with multi-hop jump host support). |
+| `linship release [--target <triple>...] [--backend ...] [--upload] [--upload-binary] [--host <name>...] [--dry-run]` | End-to-end build, package (multi-arch supported), and optional upload. |
 
-```rust
-fn main() -> Result<(), String> {
-    let config = linux_packager::BuildConfig::current_dir()?;
-    linux_packager::build_linux(&config)
-}
-```
+### Release Output Layout
 
-Build the Linux executable and return its path:
-
-```rust
-fn main() -> Result<(), String> {
-    let config = linux_packager::ReleaseConfig::current_dir()?;
-    let output = linux_packager::build_linux_artifact(&config)?;
-
-    println!("{}", output.binary_path.display());
-    Ok(())
-}
-```
-
-Build and package a complete Linux release:
-
-```rust
-fn main() -> Result<(), String> {
-    let config = linux_packager::ReleaseConfig::current_dir()?;
-    let output = linux_packager::release_linux(&config)?;
-
-    println!("{}", output.package.archive_path.display());
-    Ok(())
-}
-```
-
-Package an already-built Linux executable:
-
-```rust
-fn main() -> Result<(), String> {
-    let config = linux_packager::ReleaseConfig::current_dir()?;
-    linux_packager::package_linux(&config)?;
-    Ok(())
-}
-```
-
-The default release output is:
+Single target:
 
 ```text
 dist/
-  <package>-v<version>-x86_64-unknown-linux-musl/
-    <binary>
-    README.md
-    LICENSE
   <package>-v<version>-x86_64-unknown-linux-musl.tar.gz
   <package>-v<version>-x86_64-unknown-linux-musl.tar.gz.sha256
   <package>-v<version>-x86_64-unknown-linux-musl.json
 ```
 
-## Multi-Architecture Packaging
+Multi-target (`--target x86_64-unknown-linux-musl --target aarch64-unknown-linux-musl`
+or configured via `[build].targets`) also writes:
 
-Build or package multiple Linux musl targets (including `aarch64-unknown-linux-musl`)
-and emit a unified `<package>-v<version>-release.json` manifest:
-
-```rust
-fn main() -> Result<(), String> {
-    let config = linux_packager::ReleaseConfig::current_dir()?;
-    let output = linux_packager::release_linux_targets(
-        &config,
-        linux_packager::SUPPORTED_LINUX_MUSL_TARGETS,
-    )?;
-
-    println!("Unified manifest: {}", output.manifest_path.display());
-    Ok(())
-}
+```text
+dist/
+  <package>-v<version>-release.json
 ```
 
-Use `package_linux_targets` when the per-target binaries are already built.
-Each target emits its own archive, `.sha256` checksum, and per-target `.json` manifest,
-and the unified manifest aggregates every target entry.
+## Configuration (`linship.toml`)
 
-## Verification & Release
+```toml
+[build]
+targets = ["x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"]
+backend = "zigbuild" # or "cross"
 
-GitHub Actions CI (`.github/workflows/ci.yml`) runs:
+[package]
+dist_dir = "dist"
+# bin_name = "my-app"
+# include_files = ["config/default.toml"]
+
+[hosts.jump-bastion]
+host = "10.0.0.1"
+user = "root"
+port = 22
+identity_file = "~/.ssh/id_ed25519"
+host_key_checking = "accept-new"
+
+[hosts.prod]
+host = "10.0.0.10"
+user = "deploy"
+port = 2222
+password_env = "PROD_SSH_PASSWORD" # reads secret from environment variable
+# prompt_password = true           # or prompt interactively without storing secrets
+remote_dir = "/srv/app"
+# local_file = "dist/my-app-v0.1.0-x86_64-unknown-linux-musl.tar.gz"
+proxy_jump = "jump-bastion"
+# For multi-hop chains: proxy_jumps = ["jump-a", "jump-b"]
+host_key_checking = "accept-new"   # "strict" | "accept-new" | "insecure"
+```
+
+### Environment Variable Overrides
+
+| Variable | Purpose |
+| :--- | :--- |
+| `LINSHIP_CARGO` | Custom `cargo` executable path |
+| `LINSHIP_RUSTUP` | Custom `rustup` executable path |
+| `LINSHIP_ZIG` | Custom `zig` executable path |
+| `LINSHIP_CARGO_ZIGBUILD` | Custom `cargo-zigbuild` executable path |
+| `LINSHIP_CROSS` | Custom `cross` executable path |
+
+## Migration from `linux-packager`
+
+- **Standalone CLI**: remove `linux-packager` from `[build-dependencies]` and delete
+  `build_rs_auto` / `release_rs_auto` calls from `build.rs`; run `linship build` or
+  `linship release` directly instead.
+- **Configuration file**: rename `linux-packager.toml` to `linship.toml`, replace
+  plaintext `password` fields with `password_env` / `identity_file` / `prompt_password`,
+  and set `host_key_checking` as needed.
+- **Environment variables**: rename `XBUILD_*` tool overrides to `LINSHIP_*`.
+
+## Verification
+
+GitHub Actions CI (`.github/workflows/ci.yml`) runs on every push and PR:
 
 - `cargo fmt --all -- --check`
 - `cargo clippy --all-targets -- -D warnings`
-- `cargo test --all-targets` on Linux, macOS, and Windows
-- `cargo check --lib --target` for `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl`
-
-## File Upload
-
-Add host upload settings to the calling project's `linux-packager.toml`:
-
-```toml
-[hosts.jump-bn]
-user = "root"
-host = "10.0.8.7"
-
-[hosts.hongkong]
-user = "oaadmin"
-host = "103.1.32.201"
-password = "..."
-remote_dir = "/home/oaadmin/thales"
-local_file = "./send_test_file"
-proxy_jump = "jump-bn"
-
-[hosts.shanghai]
-user = "bruce"
-host = "103.97.112.248"
-port = "8822"
-password = "..."
-remote_dir = "/home/bruce/thales"
-local_file = "./send_test_file"
-```
-
-Upload every host that defines `local_file`:
-
-```powershell
-cargo run --example send-files
-```
-
-Preview commands without uploading:
-
-```powershell
-cargo run --example send-files -- --dry-run
-```
-
-Upload selected hosts:
-
-```powershell
-cargo run --example send-files -- hongkong shanghai
-```
-
-Use `proxy_jumps` for multiple jump hosts:
-
-```toml
-[hosts.target]
-user = "deploy"
-host = "target.example.com"
-remote_dir = "/srv/app"
-local_file = "./dist/app.tar.gz"
-proxy_jumps = ["jump-a", "jump-b"]
-```
-
-Uploads are performed over SSH by running a remote command like
-`mkdir -p <remote_dir> && cat > <remote_file>` and streaming `local_file` to
-that command's stdin. On Windows, hosts with `password` use PuTTY `plink` with a
-temporary `-pwfile`; if `plink` is missing, the library attempts to install PuTTY
-with `winget install --id PuTTY.PuTTY -e --silent`. When a Windows password
-upload uses `proxy_jump` or `proxy_jumps`, the proxy chain is opened with
-OpenSSH `ssh -W`, so existing OpenSSH keys, `~/.ssh/config`, and jump-host
-known_hosts entries can be reused. Before the batch upload, password hosts run a
-non-interactive PuTTY preflight so the library can complete the final
-`plink -batch -pwfile` upload without asking the user for input. On Linux and
-macOS, hosts with `password` use `sshpass -e ssh`.
+- `cargo test --all-targets` + CLI smoke tests on Linux, macOS, and Windows
+- `cargo check --all-targets --target` for `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl`
