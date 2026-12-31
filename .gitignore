@@ -1,2 +1,3 @@
 /target
-linux-packager.toml
+/dist
+linship.toml
