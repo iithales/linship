@@ -1,8 +1,9 @@
 use std::collections::BTreeMap;
+use std::io::{IsTerminal, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use russh_sftp::client::SftpSession;
 use russh_sftp::protocol::{FileAttributes, OpenFlags};
@@ -53,6 +54,130 @@ pub struct UploadOutcome {
     pub local_file: PathBuf,
     pub remote_path: String,
     pub bytes_written: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UploadProgress {
+    pub host_name: String,
+    pub remote_path: String,
+    pub bytes_written: u64,
+    pub total_bytes: u64,
+}
+
+pub type ProgressCallback = Arc<dyn Fn(UploadProgress) + Send + Sync>;
+
+/// Create a stderr progress callback when `enabled` is true and stderr is an interactive TTY.
+/// Returns `None` in non-TTY / CI environments so logs remain free of control characters.
+pub fn stderr_progress_callback(enabled: bool) -> Option<ProgressCallback> {
+    if !enabled || !std::io::stderr().is_terminal() {
+        return None;
+    }
+
+    struct Tracker {
+        started_at: BTreeMap<(String, String), Instant>,
+        last_render: Option<Instant>,
+    }
+
+    let state = Arc::new(Mutex::new(Tracker {
+        started_at: BTreeMap::new(),
+        last_render: None,
+    }));
+
+    Some(Arc::new(move |progress: UploadProgress| {
+        let Ok(mut tracker) = state.lock() else {
+            return;
+        };
+        let now = Instant::now();
+        let key = (progress.host_name.clone(), progress.remote_path.clone());
+        let start = *tracker.started_at.entry(key.clone()).or_insert(now);
+        let finished = progress.bytes_written >= progress.total_bytes;
+
+        if !finished
+            && tracker
+                .last_render
+                .is_some_and(|last| now.duration_since(last) < Duration::from_millis(100))
+        {
+            return;
+        }
+        tracker.last_render = Some(now);
+
+        let line = format_progress_line(&progress, now.duration_since(start));
+        let mut stderr = std::io::stderr();
+        if finished {
+            let _ = writeln!(stderr, "\r\x1b[2K{line}");
+            tracker.started_at.remove(&key);
+        } else {
+            let _ = write!(stderr, "\r\x1b[2K{line}");
+        }
+        let _ = stderr.flush();
+    }))
+}
+
+pub fn format_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = KIB * 1024.0;
+    const GIB: f64 = MIB * 1024.0;
+
+    let value = bytes as f64;
+    if value >= GIB {
+        format!("{:.2} GiB", value / GIB)
+    } else if value >= MIB {
+        format!("{:.2} MiB", value / MIB)
+    } else if value >= KIB {
+        format!("{:.1} KiB", value / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+pub fn format_progress_line(progress: &UploadProgress, elapsed: Duration) -> String {
+    let pct = progress
+        .bytes_written
+        .saturating_mul(100)
+        .checked_div(progress.total_bytes)
+        .map_or(100, |value| value.min(100));
+    let file_name = progress
+        .remote_path
+        .rsplit('/')
+        .next()
+        .filter(|name| !name.is_empty())
+        .unwrap_or(progress.remote_path.as_str());
+
+    let secs = elapsed.as_secs_f64();
+    let speed_bytes_per_sec = if secs > 0.001 && progress.bytes_written > 0 {
+        Some((progress.bytes_written as f64 / secs) as u64)
+    } else {
+        None
+    };
+
+    let speed_text = speed_bytes_per_sec
+        .map(|bps| format!("{}/s", format_bytes(bps)))
+        .unwrap_or_else(|| "-- B/s".to_string());
+
+    let eta_text = if progress.bytes_written >= progress.total_bytes {
+        "done".to_string()
+    } else if let Some(bps) = speed_bytes_per_sec.filter(|bps| *bps > 0) {
+        let remaining = progress.total_bytes.saturating_sub(progress.bytes_written);
+        let eta_secs = remaining.div_ceil(bps);
+        if eta_secs >= 60 {
+            format!("ETA {}m{:02}s", eta_secs / 60, eta_secs % 60)
+        } else {
+            format!("ETA {eta_secs}s")
+        }
+    } else {
+        "ETA --".to_string()
+    };
+
+    format!(
+        "Uploading {}: {} {:>3}% ({}/{}) {} {}",
+        progress.host_name,
+        file_name,
+        pct,
+        format_bytes(progress.bytes_written),
+        format_bytes(progress.total_bytes),
+        speed_text,
+        eta_text
+    )
 }
 
 pub fn plan_host_upload(
@@ -123,6 +248,14 @@ pub async fn upload_plans_over_connection(
     conn: &SshConnection,
     plans: &[UploadPlan],
 ) -> Result<Vec<UploadOutcome>, String> {
+    upload_plans_over_connection_with_progress(conn, plans, None).await
+}
+
+pub async fn upload_plans_over_connection_with_progress(
+    conn: &SshConnection,
+    plans: &[UploadPlan],
+    progress: Option<&ProgressCallback>,
+) -> Result<Vec<UploadOutcome>, String> {
     if plans.is_empty() {
         return Ok(Vec::new());
     }
@@ -147,12 +280,14 @@ pub async fn upload_plans_over_connection(
     let mut upload_err = None;
 
     for plan in plans {
-        match upload_via_sftp_session(
+        match upload_via_sftp_session_with_progress(
             &sftp,
             &plan.local_file,
             &plan.remote_dir,
             &plan.remote_path,
             plan.file_mode,
+            &plan.host_name,
+            progress,
         )
         .await
         {
@@ -183,6 +318,15 @@ pub async fn upload_host_plans(
     plans: &[UploadPlan],
     options: &SshConnectOptions,
 ) -> Result<Vec<UploadOutcome>, String> {
+    upload_host_plans_with_progress(config, plans, options, None).await
+}
+
+pub async fn upload_host_plans_with_progress(
+    config: &LinshipConfig,
+    plans: &[UploadPlan],
+    options: &SshConnectOptions,
+    progress: Option<&ProgressCallback>,
+) -> Result<Vec<UploadOutcome>, String> {
     let Some(first) = plans.first() else {
         return Ok(Vec::new());
     };
@@ -193,7 +337,7 @@ pub async fn upload_host_plans(
     }
 
     let conn = connect_hops(&first.hops, &config.base_dir, options).await?;
-    let outcome = upload_plans_over_connection(&conn, plans).await;
+    let outcome = upload_plans_over_connection_with_progress(&conn, plans, progress).await;
     let _ = conn.close().await;
     outcome
 }
@@ -256,8 +400,21 @@ pub async fn execute_upload_batch(
 pub async fn execute_upload_batch_with_options<F>(
     config: &LinshipConfig,
     plans: &[UploadPlan],
+    resolve_options: F,
+    max_concurrency: usize,
+) -> Result<Vec<UploadOutcome>, String>
+where
+    F: FnMut(&str) -> SshConnectOptions,
+{
+    execute_upload_batch_with_progress(config, plans, resolve_options, max_concurrency, None).await
+}
+
+pub async fn execute_upload_batch_with_progress<F>(
+    config: &LinshipConfig,
+    plans: &[UploadPlan],
     mut resolve_options: F,
     max_concurrency: usize,
+    progress: Option<ProgressCallback>,
 ) -> Result<Vec<UploadOutcome>, String>
 where
     F: FnMut(&str) -> SshConnectOptions,
@@ -286,7 +443,8 @@ where
     if effective_concurrency == 1 || groups.len() <= 1 {
         let mut outcomes = Vec::with_capacity(plans.len());
         for (group, opts) in groups.iter().zip(group_options.iter()) {
-            let mut host_outcomes = upload_host_plans(config, group, opts).await?;
+            let mut host_outcomes =
+                upload_host_plans_with_progress(config, group, opts, progress.as_ref()).await?;
             outcomes.append(&mut host_outcomes);
         }
         return Ok(outcomes);
@@ -299,13 +457,14 @@ where
         let host_name = group[0].host_name.clone();
         let cfg = config.clone();
         let sem = Arc::clone(&semaphore);
+        let prog = progress.clone();
 
         join_set.spawn(async move {
             let _permit = sem
                 .acquire_owned()
                 .await
                 .map_err(|_| format!("host `{host_name}`: upload concurrency semaphore closed"))?;
-            let result = upload_host_plans(&cfg, &group, &opts).await;
+            let result = upload_host_plans_with_progress(&cfg, &group, &opts, prog.as_ref()).await;
             Ok::<(usize, String, Result<Vec<UploadOutcome>, String>), String>((
                 idx, host_name, result,
             ))
@@ -354,6 +513,27 @@ pub async fn upload_via_sftp_session(
     remote_path: &str,
     file_mode: u32,
 ) -> Result<u64, String> {
+    upload_via_sftp_session_with_progress(
+        sftp,
+        local_file,
+        remote_dir,
+        remote_path,
+        file_mode,
+        "",
+        None,
+    )
+    .await
+}
+
+pub async fn upload_via_sftp_session_with_progress(
+    sftp: &SftpSession,
+    local_file: &Path,
+    remote_dir: &str,
+    remote_path: &str,
+    file_mode: u32,
+    host_name: &str,
+    progress: Option<&ProgressCallback>,
+) -> Result<u64, String> {
     ensure_remote_dir(sftp, remote_dir).await?;
 
     let mut source = File::open(local_file).await.map_err(|error| {
@@ -379,8 +559,11 @@ pub async fn upload_via_sftp_session(
         &mut source,
         local_file,
         &temp_path,
+        remote_path,
         file_mode,
         total_size,
+        host_name,
+        progress,
     )
     .await;
 
@@ -400,13 +583,17 @@ pub async fn upload_via_sftp_session(
     Ok(written_total)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn write_temp_remote_file(
     sftp: &SftpSession,
     source: &mut File,
     local_file: &Path,
     temp_path: &str,
+    remote_path: &str,
     file_mode: u32,
     total_size: u64,
+    host_name: &str,
+    progress: Option<&ProgressCallback>,
 ) -> Result<u64, String> {
     let mut remote_file = sftp
         .open_with_flags(
@@ -415,6 +602,15 @@ async fn write_temp_remote_file(
         )
         .await
         .map_err(|error| format!("failed to open temporary remote file `{temp_path}`: {error}"))?;
+
+    if let Some(callback) = progress {
+        callback(UploadProgress {
+            host_name: host_name.to_string(),
+            remote_path: remote_path.to_string(),
+            bytes_written: 0,
+            total_bytes: total_size,
+        });
+    }
 
     let mut buf = vec![0_u8; UPLOAD_CHUNK_BYTES];
     let mut written_total: u64 = 0;
@@ -434,6 +630,14 @@ async fn write_temp_remote_file(
             .await
             .map_err(|error| format!("failed to write to `{temp_path}`: {error}"))?;
         written_total += read as u64;
+        if let Some(callback) = progress {
+            callback(UploadProgress {
+                host_name: host_name.to_string(),
+                remote_path: remote_path.to_string(),
+                bytes_written: written_total,
+                total_bytes: total_size,
+            });
+        }
     }
 
     remote_file
@@ -1386,5 +1590,78 @@ remote_dir = "/srv/app"
         assert!(err.contains("/srv/app/my-app"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn reports_monotonic_upload_progress_and_formats_speed_eta() {
+        use std::time::Duration;
+
+        use super::{
+            ProgressCallback, UploadProgress, format_bytes, format_progress_line,
+            upload_via_sftp_session_with_progress,
+        };
+
+        let payload = vec![b'p'; 160_000];
+        let local = temp_file("progress", "demo.tar.gz", &payload);
+
+        let state = Arc::new(Mutex::new(MockFsState::default()));
+        let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+        server::run(
+            server_io,
+            MockSftpHandler {
+                state: Arc::clone(&state),
+            },
+        )
+        .await;
+        let sftp = SftpSession::new(client_io).await.unwrap();
+
+        let events = Arc::new(Mutex::new(Vec::<UploadProgress>::new()));
+        let events_clone = Arc::clone(&events);
+        let cb: ProgressCallback = Arc::new(move |progress| {
+            events_clone.lock().unwrap().push(progress);
+        });
+
+        let written = upload_via_sftp_session_with_progress(
+            &sftp,
+            &local,
+            "/srv/app",
+            "/srv/app/demo.tar.gz",
+            0o644,
+            "prod",
+            Some(&cb),
+        )
+        .await
+        .unwrap();
+        assert_eq!(written, payload.len() as u64);
+
+        let recorded = events.lock().unwrap();
+        assert!(recorded.len() >= 3);
+        assert_eq!(recorded.first().unwrap().bytes_written, 0);
+        assert_eq!(recorded.last().unwrap().bytes_written, payload.len() as u64);
+        for window in recorded.windows(2) {
+            assert!(window[1].bytes_written >= window[0].bytes_written);
+            assert_eq!(window[1].total_bytes, payload.len() as u64);
+            assert_eq!(window[1].host_name, "prod");
+        }
+
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(2048), "2.0 KiB");
+        assert_eq!(format_bytes(5 * 1024 * 1024), "5.00 MiB");
+
+        let mid_line = format_progress_line(
+            &UploadProgress {
+                host_name: "prod".to_string(),
+                remote_path: "/srv/app/demo.tar.gz".to_string(),
+                bytes_written: 5 * 1024 * 1024,
+                total_bytes: 10 * 1024 * 1024,
+            },
+            Duration::from_secs(2),
+        );
+        assert!(mid_line.contains("prod: demo.tar.gz"));
+        assert!(mid_line.contains("50%"));
+        assert!(mid_line.contains("2.50 MiB/s"));
+        assert!(mid_line.contains("ETA 2s"));
+
+        let _ = fs::remove_dir_all(local.parent().unwrap());
     }
 }

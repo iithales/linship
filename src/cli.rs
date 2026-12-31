@@ -7,7 +7,8 @@ use clap::{Args, Parser, Subcommand};
 
 use crate::deploy::{
     DEFAULT_CONFIG_FILE, DEFAULT_UPLOAD_CONCURRENCY, LinshipConfig, SshConnectOptions, UploadPlan,
-    execute_upload_batch_with_options, plan_host_upload, validate_upload_plans,
+    execute_upload_batch_with_progress, plan_host_upload, stderr_progress_callback,
+    validate_upload_plans,
 };
 use crate::{
     BuildBackend, BuildConfig, LINUX_MUSL_TARGET, ReleaseConfig, build_linux, package_linux,
@@ -210,6 +211,10 @@ pub struct UploadArgs {
     #[arg(long)]
     pub connect_timeout: Option<u64>,
 
+    /// Suppress interactive upload progress output on stderr.
+    #[arg(short, long)]
+    pub quiet: bool,
+
     /// Specific host names to upload to (defaults to all hosts defining `local_file`, or all with `remote_dir` when `--file` is set).
     pub hosts: Vec<String>,
 }
@@ -287,6 +292,10 @@ pub struct ReleaseArgs {
     /// SSH connection timeout in seconds (overrides `[deploy].connect_timeout_secs`).
     #[arg(long)]
     pub connect_timeout: Option<u64>,
+
+    /// Suppress interactive upload progress output on stderr.
+    #[arg(short, long)]
+    pub quiet: bool,
 
     /// Specific host names to upload to when `--upload` is enabled.
     #[arg(long = "host")]
@@ -697,6 +706,7 @@ fn run_release(args: ReleaseArgs) -> Result<(), String> {
             args.concurrency,
             args.known_hosts.as_deref(),
             args.connect_timeout,
+            args.quiet,
         )?;
     }
 
@@ -833,6 +843,7 @@ fn run_upload(args: UploadArgs) -> Result<(), String> {
         args.concurrency,
         args.known_hosts.as_deref(),
         args.connect_timeout,
+        args.quiet,
     )
 }
 
@@ -862,6 +873,7 @@ fn execute_upload_plans(
     concurrency: usize,
     cli_known_hosts: Option<&Path>,
     cli_connect_timeout: Option<u64>,
+    quiet: bool,
 ) -> Result<(), String> {
     if cli_connect_timeout == Some(0) {
         return Err("`--connect-timeout` must be greater than 0 seconds".to_string());
@@ -871,9 +883,10 @@ fn execute_upload_plans(
         .enable_all()
         .build()
         .map_err(|error| format!("failed to initialize async runtime: {error}"))?;
+    let progress = stderr_progress_callback(!quiet);
 
     runtime.block_on(async {
-        let outcomes = execute_upload_batch_with_options(
+        let outcomes = execute_upload_batch_with_progress(
             config,
             plans,
             |host| {
@@ -881,6 +894,7 @@ fn execute_upload_plans(
                     .expect("validated connect timeout")
             },
             concurrency,
+            progress,
         )
         .await?;
         for outcome in outcomes {
