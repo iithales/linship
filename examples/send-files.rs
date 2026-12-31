@@ -2,7 +2,7 @@ use std::env;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use linux_packager::{
+use linship::{
     DEFAULT_REMOTE_CONFIG_FILE, RemoteCommandOptions, RemoteConfig,
     prepare_file_upload_with_options, upload_configured_files_with_options,
 };

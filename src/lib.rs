@@ -1,6 +1,7 @@
 mod artifact;
 mod build_script;
 mod builder;
+pub mod cli;
 mod config;
 mod host;
 mod metadata;
