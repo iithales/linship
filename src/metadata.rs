@@ -60,6 +60,13 @@ fn select_package<'a>(metadata: &'a Value, config: &ReleaseConfig) -> Result<&'a
         .and_then(Value::as_array)
         .ok_or_else(|| "cargo metadata did not contain a packages array".to_string())?;
 
+    if let Some(package) = &config.package {
+        return packages
+            .iter()
+            .find(|entry| entry.get("name").and_then(Value::as_str) == Some(package))
+            .ok_or_else(|| format!("package `{package}` was not found in cargo metadata"));
+    }
+
     if let Some(package_name) = &config.package_name {
         if let Some(package) = packages
             .iter()
@@ -152,5 +159,56 @@ fn paths_match(left: &str, right: &Path) -> bool {
     match (left.canonicalize(), right.canonicalize()) {
         (Ok(left), Ok(right)) => left == right,
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::{select_binary_name, select_package};
+    use crate::ReleaseConfig;
+
+    #[test]
+    fn selects_member_package_in_virtual_workspace() {
+        let metadata = json!({
+            "target_directory": "/tmp/ws/target",
+            "packages": [
+                {
+                    "name": "crate-a",
+                    "version": "0.1.0",
+                    "manifest_path": "/tmp/ws/crates/crate-a/Cargo.toml",
+                    "targets": [
+                        { "name": "crate-a", "kind": ["bin"] }
+                    ]
+                },
+                {
+                    "name": "crate-b",
+                    "version": "0.2.0",
+                    "manifest_path": "/tmp/ws/crates/crate-b/Cargo.toml",
+                    "targets": [
+                        { "name": "worker", "kind": ["bin"] },
+                        { "name": "admin", "kind": ["bin"] }
+                    ]
+                }
+            ]
+        });
+
+        let root_cfg = ReleaseConfig::new("/tmp/ws");
+        assert!(select_package(&metadata, &root_cfg).is_err());
+
+        let selected_cfg = ReleaseConfig::new("/tmp/ws")
+            .with_package("crate-b")
+            .with_bin_name("worker");
+        let pkg = select_package(&metadata, &selected_cfg).unwrap();
+        assert_eq!(pkg["name"], "crate-b");
+        assert_eq!(
+            select_binary_name(pkg, selected_cfg.bin_name.as_deref()).unwrap(),
+            "worker"
+        );
+
+        let missing_cfg = ReleaseConfig::new("/tmp/ws").with_package("does-not-exist");
+        let err = select_package(&metadata, &missing_cfg).unwrap_err();
+        assert!(err.contains("does-not-exist"));
     }
 }

@@ -30,29 +30,86 @@ impl BuildTooling {
 pub(crate) struct BuildCommandSpec {
     pub(crate) program: String,
     pub(crate) args: Vec<String>,
+    pub(crate) env: Vec<(String, String)>,
 }
 
 pub(crate) fn build_command_spec(config: &BuildConfig, tooling: &BuildTooling) -> BuildCommandSpec {
-    match config.backend {
-        BuildBackend::Zigbuild => BuildCommandSpec {
-            program: tooling.cargo.clone(),
-            args: vec![
+    let (program, mut args) = match config.backend {
+        BuildBackend::Zigbuild => (
+            tooling.cargo.clone(),
+            vec![
                 "zigbuild".to_string(),
                 "--target".to_string(),
                 config.target.clone(),
                 "--release".to_string(),
             ],
-        },
-        BuildBackend::Cross => BuildCommandSpec {
-            program: tooling.cross.clone(),
-            args: vec![
+        ),
+        BuildBackend::Cross => (
+            tooling.cross.clone(),
+            vec![
                 "build".to_string(),
                 "--target".to_string(),
                 config.target.clone(),
                 "--release".to_string(),
             ],
-        },
+        ),
+    };
+
+    if let Some(package) = config
+        .package
+        .as_deref()
+        .map(str::trim)
+        .filter(|pkg| !pkg.is_empty())
+    {
+        args.push("--package".to_string());
+        args.push(package.to_string());
     }
+
+    if let Some(bin) = config
+        .bin
+        .as_deref()
+        .map(str::trim)
+        .filter(|bin| !bin.is_empty())
+    {
+        args.push("--bin".to_string());
+        args.push(bin.to_string());
+    }
+
+    if config.no_default_features {
+        args.push("--no-default-features".to_string());
+    }
+
+    if config.all_features {
+        args.push("--all-features".to_string());
+    }
+
+    let features: Vec<&str> = config
+        .features
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|feature| !feature.is_empty())
+        .collect();
+    if !features.is_empty() {
+        args.push("--features".to_string());
+        args.push(features.join(","));
+    }
+
+    let mut env = Vec::new();
+    if config.strip {
+        env.push((
+            "CARGO_PROFILE_RELEASE_STRIP".to_string(),
+            "symbols".to_string(),
+        ));
+        if config.backend == BuildBackend::Cross {
+            args.push("--config".to_string());
+            args.push("profile.release.strip=\"symbols\"".to_string());
+        }
+    }
+
+    args.extend(config.cargo_args.iter().cloned());
+
+    BuildCommandSpec { program, args, env }
 }
 
 pub fn build_linux(config: &BuildConfig) -> Result<(), String> {
@@ -104,6 +161,7 @@ pub fn build_linux_with_status(config: &BuildConfig) -> Result<i32, String> {
     let status = Command::new(&spec.program)
         .current_dir(&config.project_root)
         .args(&spec.args)
+        .envs(spec.env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
@@ -196,5 +254,59 @@ mod tests {
             "CROSS".parse::<BuildBackend>().unwrap()
         );
         assert!("unknown".parse::<BuildBackend>().is_err());
+    }
+
+    #[test]
+    fn forwards_workspace_package_bin_features_strip_and_cargo_args() {
+        let config = BuildConfig::new("/tmp/workspace")
+            .with_package("api-server")
+            .with_bin("api-bin")
+            .with_no_default_features(true)
+            .with_features(["tls", "metrics"])
+            .with_strip(true)
+            .with_cargo_args(["--locked"]);
+
+        let spec = build_command_spec(&config, &fake_tooling());
+        assert_eq!(spec.program, "cargo");
+        assert_eq!(
+            spec.args,
+            vec![
+                "zigbuild",
+                "--target",
+                "x86_64-unknown-linux-musl",
+                "--release",
+                "--package",
+                "api-server",
+                "--bin",
+                "api-bin",
+                "--no-default-features",
+                "--features",
+                "tls,metrics",
+                "--locked",
+            ]
+        );
+        assert_eq!(
+            spec.env,
+            vec![(
+                "CARGO_PROFILE_RELEASE_STRIP".to_string(),
+                "symbols".to_string()
+            )]
+        );
+
+        let cross_spec = build_command_spec(
+            &config
+                .clone()
+                .with_backend(BuildBackend::Cross)
+                .with_all_features(true),
+            &fake_tooling(),
+        );
+        assert_eq!(cross_spec.program, "cross");
+        assert!(cross_spec.args.contains(&"--all-features".to_string()));
+        assert!(
+            cross_spec
+                .args
+                .contains(&"profile.release.strip=\"symbols\"".to_string())
+        );
+        assert_eq!(cross_spec.env, spec.env);
     }
 }

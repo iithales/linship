@@ -61,6 +61,13 @@ pub struct BuildConfig {
     pub project_root: PathBuf,
     pub target: String,
     pub backend: BuildBackend,
+    pub package: Option<String>,
+    pub bin: Option<String>,
+    pub features: Vec<String>,
+    pub no_default_features: bool,
+    pub all_features: bool,
+    pub strip: bool,
+    pub cargo_args: Vec<String>,
 }
 
 impl BuildConfig {
@@ -69,6 +76,13 @@ impl BuildConfig {
             project_root: project_root.into(),
             target: LINUX_MUSL_TARGET.to_string(),
             backend: BuildBackend::default(),
+            package: None,
+            bin: None,
+            features: Vec::new(),
+            no_default_features: false,
+            all_features: false,
+            strip: false,
+            cargo_args: Vec::new(),
         }
     }
 
@@ -87,6 +101,54 @@ impl BuildConfig {
         self.backend = backend;
         self
     }
+
+    pub fn with_package(mut self, package: impl Into<String>) -> Self {
+        self.package = Some(package.into());
+        self
+    }
+
+    pub fn with_bin(mut self, bin: impl Into<String>) -> Self {
+        self.bin = Some(bin.into());
+        self
+    }
+
+    pub fn with_feature(mut self, feature: impl Into<String>) -> Self {
+        self.features.push(feature.into());
+        self
+    }
+
+    pub fn with_features<I, S>(mut self, features: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.features.extend(features.into_iter().map(Into::into));
+        self
+    }
+
+    pub fn with_no_default_features(mut self, no_default_features: bool) -> Self {
+        self.no_default_features = no_default_features;
+        self
+    }
+
+    pub fn with_all_features(mut self, all_features: bool) -> Self {
+        self.all_features = all_features;
+        self
+    }
+
+    pub fn with_strip(mut self, strip: bool) -> Self {
+        self.strip = strip;
+        self
+    }
+
+    pub fn with_cargo_args<I, S>(mut self, args: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.cargo_args.extend(args.into_iter().map(Into::into));
+        self
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -95,9 +157,15 @@ pub struct ReleaseConfig {
     pub target: String,
     pub backend: BuildBackend,
     pub dist_dir: PathBuf,
+    pub package: Option<String>,
     pub package_name: Option<String>,
     pub package_version: Option<String>,
     pub bin_name: Option<String>,
+    pub features: Vec<String>,
+    pub no_default_features: bool,
+    pub all_features: bool,
+    pub strip: bool,
+    pub cargo_args: Vec<String>,
     pub include_files: Vec<PathBuf>,
 }
 
@@ -111,9 +179,15 @@ impl ReleaseConfig {
             target: LINUX_MUSL_TARGET.to_string(),
             backend: BuildBackend::default(),
             dist_dir,
+            package: None,
             package_name: None,
             package_version: None,
             bin_name: None,
+            features: Vec::new(),
+            no_default_features: false,
+            all_features: false,
+            strip: false,
+            cargo_args: Vec::new(),
             include_files: Vec::new(),
         }
     }
@@ -129,6 +203,13 @@ impl ReleaseConfig {
             project_root: self.project_root.clone(),
             target: self.target.clone(),
             backend: self.backend,
+            package: self.package.clone(),
+            bin: self.bin_name.clone(),
+            features: self.features.clone(),
+            no_default_features: self.no_default_features,
+            all_features: self.all_features,
+            strip: self.strip,
+            cargo_args: self.cargo_args.clone(),
         }
     }
 
@@ -147,6 +228,11 @@ impl ReleaseConfig {
         self
     }
 
+    pub fn with_package(mut self, package: impl Into<String>) -> Self {
+        self.package = Some(package.into());
+        self
+    }
+
     pub fn with_package_name(mut self, package_name: impl Into<String>) -> Self {
         self.package_name = Some(package_name.into());
         self
@@ -159,6 +245,44 @@ impl ReleaseConfig {
 
     pub fn with_bin_name(mut self, bin_name: impl Into<String>) -> Self {
         self.bin_name = Some(bin_name.into());
+        self
+    }
+
+    pub fn with_feature(mut self, feature: impl Into<String>) -> Self {
+        self.features.push(feature.into());
+        self
+    }
+
+    pub fn with_features<I, S>(mut self, features: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.features.extend(features.into_iter().map(Into::into));
+        self
+    }
+
+    pub fn with_no_default_features(mut self, no_default_features: bool) -> Self {
+        self.no_default_features = no_default_features;
+        self
+    }
+
+    pub fn with_all_features(mut self, all_features: bool) -> Self {
+        self.all_features = all_features;
+        self
+    }
+
+    pub fn with_strip(mut self, strip: bool) -> Self {
+        self.strip = strip;
+        self
+    }
+
+    pub fn with_cargo_args<I, S>(mut self, args: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.cargo_args.extend(args.into_iter().map(Into::into));
         self
     }
 

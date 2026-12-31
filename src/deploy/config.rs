@@ -41,6 +41,18 @@ pub struct BuildSection {
     #[serde(default)]
     pub targets: Vec<String>,
     pub backend: Option<BuildBackend>,
+    pub package: Option<String>,
+    pub bin: Option<String>,
+    #[serde(default)]
+    pub features: Vec<String>,
+    #[serde(default)]
+    pub no_default_features: bool,
+    #[serde(default)]
+    pub all_features: bool,
+    #[serde(default)]
+    pub strip: bool,
+    #[serde(default)]
+    pub cargo_args: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -316,6 +328,18 @@ impl LinshipConfig {
     }
 
     pub fn validate(&self) -> Result<(), String> {
+        if let Some(package) = &self.build.package
+            && package.trim().is_empty()
+        {
+            return Err("`[build].package` cannot be empty".to_string());
+        }
+
+        if let Some(bin) = &self.build.bin
+            && bin.trim().is_empty()
+        {
+            return Err("`[build].bin` cannot be empty".to_string());
+        }
+
         for (name, host) in &self.hosts {
             if host.host.trim().is_empty() {
                 return Err(format!("host `{name}` requires a non-empty `host` field"));

@@ -20,6 +20,17 @@ pub const STARTER_LINSHIP_TOML: &str = r#"# linship configuration — cross-plat
 targets = ["x86_64-unknown-linux-musl"]
 # Cross-compilation backend: "zigbuild" (default, native on Win/Mac/Linux) or "cross" (Docker).
 backend = "zigbuild"
+# Workspace package name (equivalent to `cargo --package <name>`).
+# package = "my-app"
+# Explicit binary target to build (equivalent to `cargo --bin <name>`).
+# bin = "my-app"
+# Optional Cargo feature flags and release symbol stripping.
+# features = []
+# no_default_features = false
+# all_features = false
+# strip = true
+# Extra trailing arguments passed to Cargo.
+# cargo_args = ["--locked"]
 
 [package]
 # Output directory for release archives, checksums, and manifests.
@@ -99,6 +110,34 @@ pub struct BuildArgs {
     /// Cross-compilation backend (`zigbuild` or `cross`).
     #[arg(long)]
     pub backend: Option<BuildBackend>,
+
+    /// Cargo workspace package to build (`cargo --package`).
+    #[arg(short = 'p', long)]
+    pub package: Option<String>,
+
+    /// Explicit binary target to build (`cargo --bin`).
+    #[arg(long)]
+    pub bin: Option<String>,
+
+    /// Space or comma separated list of Cargo features to activate.
+    #[arg(long, value_delimiter = ',')]
+    pub features: Vec<String>,
+
+    /// Do not activate the `default` Cargo feature.
+    #[arg(long)]
+    pub no_default_features: bool,
+
+    /// Activate all available Cargo features.
+    #[arg(long)]
+    pub all_features: bool,
+
+    /// Strip debug symbols from the release binary (`CARGO_PROFILE_RELEASE_STRIP=symbols`).
+    #[arg(long)]
+    pub strip: bool,
+
+    /// Additional trailing arguments passed through to Cargo (after `--`).
+    #[arg(last = true)]
+    pub cargo_args: Vec<String>,
 }
 
 #[derive(Debug, Args)]
@@ -118,6 +157,10 @@ pub struct PackageArgs {
     /// Output directory for packaged artifacts.
     #[arg(long)]
     pub dist_dir: Option<PathBuf>,
+
+    /// Cargo workspace package to package (`cargo --package`).
+    #[arg(short = 'p', long)]
+    pub package: Option<String>,
 
     /// Explicit binary name when the package defines multiple binaries.
     #[arg(long)]
@@ -176,9 +219,29 @@ pub struct ReleaseArgs {
     #[arg(long)]
     pub dist_dir: Option<PathBuf>,
 
+    /// Cargo workspace package to build and package (`cargo --package`).
+    #[arg(short = 'p', long)]
+    pub package: Option<String>,
+
     /// Explicit binary name when the package defines multiple binaries.
     #[arg(long)]
     pub bin: Option<String>,
+
+    /// Space or comma separated list of Cargo features to activate.
+    #[arg(long, value_delimiter = ',')]
+    pub features: Vec<String>,
+
+    /// Do not activate the `default` Cargo feature.
+    #[arg(long)]
+    pub no_default_features: bool,
+
+    /// Activate all available Cargo features.
+    #[arg(long)]
+    pub all_features: bool,
+
+    /// Strip debug symbols from the release binary (`CARGO_PROFILE_RELEASE_STRIP=symbols`).
+    #[arg(long)]
+    pub strip: bool,
 
     /// Additional files to include in the release archive (repeatable).
     #[arg(long = "include")]
@@ -203,6 +266,10 @@ pub struct ReleaseArgs {
     /// Specific host names to upload to when `--upload` is enabled.
     #[arg(long = "host")]
     pub hosts: Vec<String>,
+
+    /// Additional trailing arguments passed through to Cargo (after `--`).
+    #[arg(last = true)]
+    pub cargo_args: Vec<String>,
 }
 
 #[derive(Debug, Args)]
@@ -300,11 +367,17 @@ fn resolve_project_root(project_dir: Option<PathBuf>) -> Result<PathBuf, String>
 }
 
 fn run_build(args: BuildArgs) -> Result<(), String> {
-    let project_root = resolve_project_root(args.project_dir)?;
+    let config = resolve_build_config(&args)?;
+    build_linux(&config)
+}
+
+pub fn resolve_build_config(args: &BuildArgs) -> Result<BuildConfig, String> {
+    let project_root = resolve_project_root(args.project_dir.clone())?;
     let file_config = load_optional_config(&project_root, args.config.as_deref())?;
 
     let target = args
         .target
+        .clone()
         .or_else(|| {
             file_config
                 .as_ref()
@@ -316,10 +389,50 @@ fn run_build(args: BuildArgs) -> Result<(), String> {
         .or_else(|| file_config.as_ref().and_then(|cfg| cfg.build.backend))
         .unwrap_or_default();
 
-    let config = BuildConfig::new(project_root)
+    let mut config = BuildConfig::new(project_root)
         .with_target(target)
         .with_backend(backend);
-    build_linux(&config)
+
+    if let Some(cfg) = &file_config {
+        if let Some(package) = &cfg.build.package {
+            config = config.with_package(package);
+        }
+        if let Some(bin) = cfg.build.bin.as_ref().or(cfg.package.bin_name.as_ref()) {
+            config = config.with_bin(bin);
+        }
+        if !cfg.build.features.is_empty() {
+            config = config.with_features(cfg.build.features.iter().cloned());
+        }
+        config = config
+            .with_no_default_features(cfg.build.no_default_features)
+            .with_all_features(cfg.build.all_features)
+            .with_strip(cfg.build.strip)
+            .with_cargo_args(cfg.build.cargo_args.iter().cloned());
+    }
+
+    if let Some(package) = &args.package {
+        config = config.with_package(package);
+    }
+    if let Some(bin) = &args.bin {
+        config = config.with_bin(bin);
+    }
+    if !args.features.is_empty() {
+        config.features = args.features.clone();
+    }
+    if args.no_default_features {
+        config = config.with_no_default_features(true);
+    }
+    if args.all_features {
+        config = config.with_all_features(true);
+    }
+    if args.strip {
+        config = config.with_strip(true);
+    }
+    if !args.cargo_args.is_empty() {
+        config = config.with_cargo_args(args.cargo_args.iter().cloned());
+    }
+
+    Ok(config)
 }
 
 fn run_package(args: PackageArgs) -> Result<(), String> {
@@ -336,8 +449,11 @@ fn run_package(args: PackageArgs) -> Result<(), String> {
         .unwrap_or_else(|| LINUX_MUSL_TARGET.to_string());
 
     let mut config = ReleaseConfig::new(&project_root).with_target(target);
-    if let Some(pkg) = file_config.as_ref().map(|cfg| &cfg.package) {
-        if let Some(dist_dir) = &pkg.dist_dir {
+    if let Some(cfg) = &file_config {
+        if let Some(package) = &cfg.build.package {
+            config = config.with_package(package);
+        }
+        if let Some(dist_dir) = &cfg.package.dist_dir {
             let resolved = if dist_dir.is_absolute() {
                 dist_dir.clone()
             } else {
@@ -345,16 +461,19 @@ fn run_package(args: PackageArgs) -> Result<(), String> {
             };
             config = config.with_dist_dir(resolved);
         }
-        if let Some(bin_name) = &pkg.bin_name {
+        if let Some(bin_name) = cfg.package.bin_name.as_ref().or(cfg.build.bin.as_ref()) {
             config = config.with_bin_name(bin_name);
         }
-        for include in &pkg.include_files {
+        for include in &cfg.package.include_files {
             config = config.with_include_file(include);
         }
     }
 
     if let Some(dist_dir) = args.dist_dir {
         config = config.with_dist_dir(dist_dir);
+    }
+    if let Some(package) = args.package {
+        config = config.with_package(package);
     }
     if let Some(bin) = args.bin {
         config = config.with_bin_name(bin);
@@ -389,8 +508,20 @@ pub fn resolve_release_plan(args: &ReleaseArgs) -> Result<ResolvedReleasePlan, S
         .with_target(&targets[0])
         .with_backend(backend);
 
-    if let Some(pkg) = file_config.as_ref().map(|cfg| &cfg.package) {
-        if let Some(dist_dir) = &pkg.dist_dir {
+    if let Some(cfg) = &file_config {
+        if let Some(package) = &cfg.build.package {
+            release_config = release_config.with_package(package);
+        }
+        if !cfg.build.features.is_empty() {
+            release_config = release_config.with_features(cfg.build.features.iter().cloned());
+        }
+        release_config = release_config
+            .with_no_default_features(cfg.build.no_default_features)
+            .with_all_features(cfg.build.all_features)
+            .with_strip(cfg.build.strip)
+            .with_cargo_args(cfg.build.cargo_args.iter().cloned());
+
+        if let Some(dist_dir) = &cfg.package.dist_dir {
             let resolved = if dist_dir.is_absolute() {
                 dist_dir.clone()
             } else {
@@ -398,10 +529,10 @@ pub fn resolve_release_plan(args: &ReleaseArgs) -> Result<ResolvedReleasePlan, S
             };
             release_config = release_config.with_dist_dir(resolved);
         }
-        if let Some(bin_name) = &pkg.bin_name {
+        if let Some(bin_name) = cfg.build.bin.as_ref().or(cfg.package.bin_name.as_ref()) {
             release_config = release_config.with_bin_name(bin_name);
         }
-        for include in &pkg.include_files {
+        for include in &cfg.package.include_files {
             release_config = release_config.with_include_file(include);
         }
     }
@@ -409,8 +540,26 @@ pub fn resolve_release_plan(args: &ReleaseArgs) -> Result<ResolvedReleasePlan, S
     if let Some(dist_dir) = &args.dist_dir {
         release_config = release_config.with_dist_dir(dist_dir);
     }
+    if let Some(package) = &args.package {
+        release_config = release_config.with_package(package);
+    }
     if let Some(bin) = &args.bin {
         release_config = release_config.with_bin_name(bin);
+    }
+    if !args.features.is_empty() {
+        release_config.features = args.features.clone();
+    }
+    if args.no_default_features {
+        release_config = release_config.with_no_default_features(true);
+    }
+    if args.all_features {
+        release_config = release_config.with_all_features(true);
+    }
+    if args.strip {
+        release_config = release_config.with_strip(true);
+    }
+    if !args.cargo_args.is_empty() {
+        release_config = release_config.with_cargo_args(args.cargo_args.iter().cloned());
     }
     for include in &args.include_files {
         release_config = release_config.with_include_file(include);
@@ -662,7 +811,7 @@ mod tests {
 
     use super::{
         Cli, Command, build_release_upload_plans, build_upload_plans, init_config_file,
-        normalize_args, render_upload_plan, resolve_release_plan, run,
+        normalize_args, render_upload_plan, resolve_build_config, resolve_release_plan, run,
     };
     use crate::BuildBackend;
     use crate::deploy::LinshipConfig;
@@ -894,6 +1043,72 @@ remote_dir = "/srv/app"
         let err = build_release_upload_plans(&unfiltered_cfg, &["prod".to_string()], &artifacts)
             .unwrap_err();
         assert!(err.contains("upload collision on host `prod`"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merges_build_flags_from_linship_toml_and_cli_overrides() {
+        let dir = temp_dir("build-flags");
+        fs::write(
+            dir.join("linship.toml"),
+            r#"
+[build]
+targets = ["x86_64-unknown-linux-musl"]
+package = "ws-member"
+bin = "server"
+features = ["default-feat"]
+strip = true
+cargo_args = ["--locked"]
+"#,
+        )
+        .unwrap();
+
+        let cli = Cli::try_parse_from([
+            "linship",
+            "build",
+            "--project-dir",
+            dir.to_str().unwrap(),
+            "--features",
+            "prod,metrics",
+            "--no-default-features",
+            "--",
+            "--verbose",
+        ])
+        .unwrap();
+
+        let Command::Build(build_args) = cli.command else {
+            panic!("expected build command");
+        };
+        let cfg = resolve_build_config(&build_args).unwrap();
+        assert_eq!(cfg.package.as_deref(), Some("ws-member"));
+        assert_eq!(cfg.bin.as_deref(), Some("server"));
+        assert_eq!(cfg.features, vec!["prod", "metrics"]);
+        assert!(cfg.no_default_features);
+        assert!(cfg.strip);
+        assert_eq!(cfg.cargo_args, vec!["--locked", "--verbose"]);
+
+        let rel_cli = Cli::try_parse_from([
+            "linship",
+            "release",
+            "--project-dir",
+            dir.to_str().unwrap(),
+            "-p",
+            "override-pkg",
+            "--all-features",
+            "--dry-run",
+        ])
+        .unwrap();
+        let Command::Release(rel_args) = rel_cli.command else {
+            panic!("expected release command");
+        };
+        let plan = resolve_release_plan(&rel_args).unwrap();
+        let build_cfg = plan.release_config.build_config();
+        assert_eq!(build_cfg.package.as_deref(), Some("override-pkg"));
+        assert_eq!(build_cfg.bin.as_deref(), Some("server"));
+        assert!(build_cfg.all_features);
+        assert!(build_cfg.strip);
+        assert_eq!(build_cfg.cargo_args, vec!["--locked"]);
 
         let _ = fs::remove_dir_all(&dir);
     }
