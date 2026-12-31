@@ -10,7 +10,8 @@ pub use config::{
 };
 pub use known_hosts::{default_known_hosts_path, verify_host_key};
 pub use sftp::{
-    UploadOutcome, UploadPlan, ensure_remote_dir, plan_host_upload, remote_dir_ancestors,
-    upload_host, upload_over_connection, upload_via_sftp_session,
+    DEFAULT_UPLOAD_CONCURRENCY, UploadOutcome, UploadPlan, ensure_remote_dir, execute_upload_batch,
+    group_plans_by_host, plan_host_upload, remote_dir_ancestors, upload_host, upload_host_plans,
+    upload_over_connection, upload_plans_over_connection, upload_via_sftp_session,
 };
 pub use ssh::{SshConnectOptions, SshConnection, connect_hops, connect_host};

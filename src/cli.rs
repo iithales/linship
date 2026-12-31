@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use clap::{Args, Parser, Subcommand};
 
 use crate::deploy::{
-    DEFAULT_CONFIG_FILE, LinshipConfig, SshConnectOptions, UploadPlan, plan_host_upload,
-    upload_host,
+    DEFAULT_CONFIG_FILE, DEFAULT_UPLOAD_CONCURRENCY, LinshipConfig, SshConnectOptions, UploadPlan,
+    execute_upload_batch, plan_host_upload,
 };
 use crate::{
     BuildBackend, BuildConfig, LINUX_MUSL_TARGET, ReleaseConfig, build_linux, package_linux,
@@ -144,6 +144,10 @@ pub struct UploadArgs {
     #[arg(long)]
     pub dry_run: bool,
 
+    /// Maximum number of distinct hosts to upload to concurrently (forced to 1 for interactive password prompts).
+    #[arg(long, default_value_t = DEFAULT_UPLOAD_CONCURRENCY)]
+    pub concurrency: usize,
+
     /// Specific host names to upload to (defaults to all hosts defining `local_file`, or all with `remote_dir` when `--file` is set).
     pub hosts: Vec<String>,
 }
@@ -189,6 +193,10 @@ pub struct ReleaseArgs {
     /// Preview release and upload actions without executing builds or SSH uploads.
     #[arg(long)]
     pub dry_run: bool,
+
+    /// Maximum number of distinct hosts to upload to concurrently (forced to 1 for interactive password prompts).
+    #[arg(long, default_value_t = DEFAULT_UPLOAD_CONCURRENCY)]
+    pub concurrency: usize,
 
     /// Specific host names to upload to when `--upload` is enabled.
     #[arg(long = "host")]
@@ -484,7 +492,7 @@ fn run_release(args: ReleaseArgs) -> Result<(), String> {
                 upload_plans.push(plan_host_upload(cfg, host, Some(artifact), None)?);
             }
         }
-        execute_upload_plans(cfg, &upload_plans)?;
+        execute_upload_plans(cfg, &upload_plans, args.concurrency)?;
     }
 
     Ok(())
@@ -579,10 +587,14 @@ fn run_upload(args: UploadArgs) -> Result<(), String> {
         return Ok(());
     }
 
-    execute_upload_plans(&config, &plans)
+    execute_upload_plans(&config, &plans, args.concurrency)
 }
 
-fn execute_upload_plans(config: &LinshipConfig, plans: &[UploadPlan]) -> Result<(), String> {
+fn execute_upload_plans(
+    config: &LinshipConfig,
+    plans: &[UploadPlan],
+    concurrency: usize,
+) -> Result<(), String> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -590,15 +602,8 @@ fn execute_upload_plans(config: &LinshipConfig, plans: &[UploadPlan]) -> Result<
     let options = SshConnectOptions::default();
 
     runtime.block_on(async {
-        for plan in plans {
-            let outcome = upload_host(
-                config,
-                &plan.host_name,
-                Some(&plan.local_file),
-                Some(&plan.remote_dir),
-                &options,
-            )
-            .await?;
+        let outcomes = execute_upload_batch(config, plans, &options, concurrency).await?;
+        for outcome in outcomes {
             println!(
                 "Uploaded {}: {} -> {} ({} bytes)",
                 outcome.host_name,

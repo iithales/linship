@@ -1,4 +1,6 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -6,6 +8,8 @@ use russh_sftp::client::SftpSession;
 use russh_sftp::protocol::{FileAttributes, OpenFlags};
 use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 
 use crate::deploy::config::{
     LinshipConfig, ResolvedHop, normalize_remote_dir, normalize_remote_file_path,
@@ -13,6 +17,7 @@ use crate::deploy::config::{
 use crate::deploy::ssh::{SshConnectOptions, SshConnection, connect_hops};
 
 const UPLOAD_CHUNK_BYTES: usize = 64 * 1024;
+pub const DEFAULT_UPLOAD_CONCURRENCY: usize = 4;
 static TEMP_UPLOAD_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Debug)]
@@ -108,6 +113,20 @@ pub async fn upload_over_connection(
     conn: &SshConnection,
     plan: &UploadPlan,
 ) -> Result<UploadOutcome, String> {
+    let mut outcomes = upload_plans_over_connection(conn, std::slice::from_ref(plan)).await?;
+    outcomes
+        .pop()
+        .ok_or_else(|| "internal error: expected one upload outcome".to_string())
+}
+
+pub async fn upload_plans_over_connection(
+    conn: &SshConnection,
+    plans: &[UploadPlan],
+) -> Result<Vec<UploadOutcome>, String> {
+    if plans.is_empty() {
+        return Ok(Vec::new());
+    }
+
     let channel = conn
         .session()
         .channel_open_session()
@@ -122,24 +141,169 @@ pub async fn upload_over_connection(
         .await
         .map_err(|error| format!("failed to initialize SFTP session: {error}"))?;
 
-    let result = upload_via_sftp_session(
-        &sftp,
-        &plan.local_file,
-        &plan.remote_dir,
-        &plan.remote_path,
-        plan.file_mode,
-    )
-    .await;
+    let mut outcomes = Vec::with_capacity(plans.len());
+    let mut upload_err = None;
+
+    for plan in plans {
+        match upload_via_sftp_session(
+            &sftp,
+            &plan.local_file,
+            &plan.remote_dir,
+            &plan.remote_path,
+            plan.file_mode,
+        )
+        .await
+        {
+            Ok(bytes_written) => outcomes.push(UploadOutcome {
+                host_name: plan.host_name.clone(),
+                local_file: plan.local_file.clone(),
+                remote_path: plan.remote_path.clone(),
+                bytes_written,
+            }),
+            Err(error) => {
+                upload_err = Some(error);
+                break;
+            }
+        }
+    }
 
     let _ = sftp.close().await;
 
-    let bytes_written = result?;
-    Ok(UploadOutcome {
-        host_name: plan.host_name.clone(),
-        local_file: plan.local_file.clone(),
-        remote_path: plan.remote_path.clone(),
-        bytes_written,
-    })
+    if let Some(error) = upload_err {
+        return Err(error);
+    }
+
+    Ok(outcomes)
+}
+
+pub async fn upload_host_plans(
+    config: &LinshipConfig,
+    plans: &[UploadPlan],
+    options: &SshConnectOptions,
+) -> Result<Vec<UploadOutcome>, String> {
+    let Some(first) = plans.first() else {
+        return Ok(Vec::new());
+    };
+    if plans.iter().any(|plan| plan.host_name != first.host_name) {
+        return Err(
+            "upload_host_plans requires all upload plans to target the same host".to_string(),
+        );
+    }
+
+    let conn = connect_hops(&first.hops, &config.base_dir, options).await?;
+    let outcome = upload_plans_over_connection(&conn, plans).await;
+    let _ = conn.close().await;
+    outcome
+}
+
+/// Group upload plans by `host_name` while preserving first-seen host order and per-host plan order.
+pub fn group_plans_by_host(plans: &[UploadPlan]) -> Vec<Vec<UploadPlan>> {
+    let mut host_order = Vec::new();
+    let mut by_host: BTreeMap<String, Vec<UploadPlan>> = BTreeMap::new();
+
+    for plan in plans {
+        if !by_host.contains_key(&plan.host_name) {
+            host_order.push(plan.host_name.clone());
+        }
+        by_host
+            .entry(plan.host_name.clone())
+            .or_default()
+            .push(plan.clone());
+    }
+
+    host_order
+        .into_iter()
+        .filter_map(|host| by_host.remove(&host))
+        .collect()
+}
+
+fn batch_requires_interactive_prompt(plans: &[UploadPlan], options: &SshConnectOptions) -> bool {
+    options.interactive_password
+        && plans
+            .iter()
+            .any(|plan| plan.hops.iter().any(|hop| hop.config.prompt_password))
+}
+
+pub async fn execute_upload_batch(
+    config: &LinshipConfig,
+    plans: &[UploadPlan],
+    options: &SshConnectOptions,
+    max_concurrency: usize,
+) -> Result<Vec<UploadOutcome>, String> {
+    if plans.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let groups = group_plans_by_host(plans);
+    let effective_concurrency = if batch_requires_interactive_prompt(plans, options) {
+        1
+    } else {
+        max_concurrency.max(1)
+    };
+
+    if effective_concurrency == 1 || groups.len() <= 1 {
+        let mut outcomes = Vec::with_capacity(plans.len());
+        for group in &groups {
+            let mut host_outcomes = upload_host_plans(config, group, options).await?;
+            outcomes.append(&mut host_outcomes);
+        }
+        return Ok(outcomes);
+    }
+
+    let semaphore = Arc::new(Semaphore::new(effective_concurrency));
+    let mut join_set = JoinSet::new();
+
+    for (idx, group) in groups.into_iter().enumerate() {
+        let host_name = group[0].host_name.clone();
+        let cfg = config.clone();
+        let opts = options.clone();
+        let sem = Arc::clone(&semaphore);
+
+        join_set.spawn(async move {
+            let _permit = sem
+                .acquire_owned()
+                .await
+                .map_err(|_| format!("host `{host_name}`: upload concurrency semaphore closed"))?;
+            let result = upload_host_plans(&cfg, &group, &opts).await;
+            Ok::<(usize, String, Result<Vec<UploadOutcome>, String>), String>((
+                idx, host_name, result,
+            ))
+        });
+    }
+
+    let mut ordered: Vec<(usize, Vec<UploadOutcome>)> = Vec::new();
+    let mut errors: Vec<(usize, String)> = Vec::new();
+
+    while let Some(joined) = join_set.join_next().await {
+        match joined {
+            Ok(Ok((idx, _host_name, Ok(host_outcomes)))) => {
+                ordered.push((idx, host_outcomes));
+            }
+            Ok(Ok((idx, host_name, Err(error)))) => {
+                errors.push((idx, format!("host `{host_name}`: {error}")));
+            }
+            Ok(Err(error)) => {
+                errors.push((usize::MAX, error));
+            }
+            Err(join_error) => {
+                errors.push((usize::MAX, format!("upload task panicked: {join_error}")));
+            }
+        }
+    }
+
+    if !errors.is_empty() {
+        errors.sort_by_key(|(idx, _)| *idx);
+        let messages: Vec<String> = errors.into_iter().map(|(_, msg)| msg).collect();
+        return Err(messages.join("; "));
+    }
+
+    ordered.sort_by_key(|(idx, _)| *idx);
+    let mut outcomes = Vec::with_capacity(plans.len());
+    for (_, mut host_outcomes) in ordered {
+        outcomes.append(&mut host_outcomes);
+    }
+
+    Ok(outcomes)
 }
 
 pub async fn upload_via_sftp_session(
@@ -848,5 +1012,295 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(local.parent().unwrap());
+    }
+
+    #[derive(Clone)]
+    struct MockSshSftpServer {
+        expected_user: String,
+        expected_password: String,
+        fs_state: Arc<Mutex<MockFsState>>,
+        ssh_connections: Arc<std::sync::atomic::AtomicUsize>,
+        sftp_sessions: Arc<std::sync::atomic::AtomicUsize>,
+        channels: Arc<Mutex<HashMap<russh::ChannelId, russh::Channel<russh::server::Msg>>>>,
+    }
+
+    impl russh::server::Server for MockSshSftpServer {
+        type Handler = Self;
+
+        fn new_client(&mut self, _peer_addr: Option<std::net::SocketAddr>) -> Self::Handler {
+            self.ssh_connections
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Self {
+                expected_user: self.expected_user.clone(),
+                expected_password: self.expected_password.clone(),
+                fs_state: Arc::clone(&self.fs_state),
+                ssh_connections: Arc::clone(&self.ssh_connections),
+                sftp_sessions: Arc::clone(&self.sftp_sessions),
+                channels: Arc::new(Mutex::new(HashMap::new())),
+            }
+        }
+    }
+
+    impl russh::server::Handler for MockSshSftpServer {
+        type Error = russh::Error;
+
+        async fn auth_password(
+            &mut self,
+            user: &str,
+            password: &str,
+        ) -> Result<russh::server::Auth, Self::Error> {
+            if user == self.expected_user && password == self.expected_password {
+                Ok(russh::server::Auth::Accept)
+            } else {
+                Ok(russh::server::Auth::Reject {
+                    proceed_with_methods: None,
+                    partial_success: false,
+                })
+            }
+        }
+
+        async fn channel_open_session(
+            &mut self,
+            channel: russh::Channel<russh::server::Msg>,
+            _session: &mut russh::server::Session,
+        ) -> Result<bool, Self::Error> {
+            self.channels.lock().unwrap().insert(channel.id(), channel);
+            Ok(true)
+        }
+
+        async fn subsystem_request(
+            &mut self,
+            channel_id: russh::ChannelId,
+            name: &str,
+            session: &mut russh::server::Session,
+        ) -> Result<(), Self::Error> {
+            if name == "sftp"
+                && let Some(channel) = self.channels.lock().unwrap().remove(&channel_id)
+            {
+                self.sftp_sessions
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                session.channel_success(channel_id)?;
+                let handler = MockSftpHandler {
+                    state: Arc::clone(&self.fs_state),
+                };
+                tokio::spawn(async move {
+                    server::run(channel.into_stream(), handler).await;
+                });
+                return Ok(());
+            }
+            session.channel_failure(channel_id)?;
+            Ok(())
+        }
+    }
+
+    async fn spawn_mock_ssh_sftp(
+        user: &str,
+        password: &str,
+    ) -> (
+        u16,
+        Arc<Mutex<MockFsState>>,
+        Arc<std::sync::atomic::AtomicUsize>,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        use russh::keys::ssh_key::rand_core::OsRng;
+        use russh::keys::{Algorithm, PrivateKey};
+        use russh::server::Server as _;
+
+        let fs_state = Arc::new(Mutex::new(MockFsState {
+            support_posix_rename: true,
+            ..MockFsState::default()
+        }));
+        let ssh_connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sftp_sessions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let host_key = PrivateKey::random(&mut OsRng, Algorithm::Ed25519).unwrap();
+        let config = Arc::new(russh::server::Config {
+            keys: vec![host_key],
+            ..russh::server::Config::default()
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let mut srv = MockSshSftpServer {
+            expected_user: user.to_string(),
+            expected_password: password.to_string(),
+            fs_state: Arc::clone(&fs_state),
+            ssh_connections: Arc::clone(&ssh_connections),
+            sftp_sessions: Arc::clone(&sftp_sessions),
+            channels: Arc::new(Mutex::new(HashMap::new())),
+        };
+        tokio::spawn(async move {
+            let _ = srv.run_on_socket(config, &listener).await;
+        });
+
+        (port, fs_state, ssh_connections, sftp_sessions)
+    }
+
+    #[tokio::test]
+    async fn reuses_single_ssh_and_sftp_session_per_host_and_runs_multi_host_batch() {
+        use super::{
+            batch_requires_interactive_prompt, execute_upload_batch, group_plans_by_host,
+            plan_host_upload,
+        };
+        use crate::deploy::{LinshipConfig, SshConnectOptions};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("linship-batch-test-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let file_a = dir.join("app-x86_64.tar.gz");
+        let file_b = dir.join("app-aarch64.tar.gz");
+        fs::write(&file_a, b"payload-x86_64").unwrap();
+        fs::write(&file_b, b"payload-aarch64").unwrap();
+
+        let (port_a, state_a, conns_a, sftps_a) = spawn_mock_ssh_sftp("deploy", "pw-a").await;
+        let (port_b, state_b, conns_b, sftps_b) = spawn_mock_ssh_sftp("deploy", "pw-b").await;
+
+        let config = LinshipConfig::parse_str(
+            &format!(
+                r#"
+[hosts.alpha]
+host = "127.0.0.1"
+port = {port_a}
+user = "deploy"
+password = "pw-a"
+remote_dir = "/srv/alpha"
+host_key_checking = "insecure"
+
+[hosts.beta]
+host = "127.0.0.1"
+port = {port_b}
+user = "deploy"
+password = "pw-b"
+remote_dir = "/srv/beta"
+host_key_checking = "insecure"
+"#
+            ),
+            dir.clone(),
+        )
+        .unwrap();
+
+        // Interleave plans across hosts to confirm grouping merges same-host uploads
+        let plans = vec![
+            plan_host_upload(&config, "alpha", Some(&file_a), None).unwrap(),
+            plan_host_upload(&config, "beta", Some(&file_a), None).unwrap(),
+            plan_host_upload(&config, "alpha", Some(&file_b), None).unwrap(),
+            plan_host_upload(&config, "beta", Some(&file_b), None).unwrap(),
+        ];
+
+        let grouped = group_plans_by_host(&plans);
+        assert_eq!(grouped.len(), 2);
+        assert_eq!(grouped[0].len(), 2);
+        assert_eq!(grouped[0][0].host_name, "alpha");
+        assert_eq!(grouped[1][0].host_name, "beta");
+
+        let options = SshConnectOptions {
+            known_hosts_path: Some(dir.join("known_hosts")),
+            interactive_password: false,
+            ..SshConnectOptions::default()
+        };
+        assert!(!batch_requires_interactive_prompt(&plans, &options));
+
+        let outcomes = execute_upload_batch(&config, &plans, &options, 4)
+            .await
+            .unwrap();
+        assert_eq!(outcomes.len(), 4);
+        assert_eq!(outcomes[0].host_name, "alpha");
+        assert_eq!(outcomes[1].host_name, "alpha");
+        assert_eq!(outcomes[2].host_name, "beta");
+        assert_eq!(outcomes[3].host_name, "beta");
+
+        // Each host opened exactly 1 SSH connection and 1 SFTP session for both files
+        assert_eq!(conns_a.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(sftps_a.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(conns_b.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(sftps_b.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        {
+            let guard_a = state_a.lock().unwrap();
+            assert_eq!(
+                guard_a
+                    .files
+                    .get("/srv/alpha/app-x86_64.tar.gz")
+                    .map(Vec::as_slice),
+                Some(b"payload-x86_64".as_slice())
+            );
+            assert_eq!(
+                guard_a
+                    .files
+                    .get("/srv/alpha/app-aarch64.tar.gz")
+                    .map(Vec::as_slice),
+                Some(b"payload-aarch64".as_slice())
+            );
+        }
+        {
+            let guard_b = state_b.lock().unwrap();
+            assert_eq!(
+                guard_b
+                    .files
+                    .get("/srv/beta/app-x86_64.tar.gz")
+                    .map(Vec::as_slice),
+                Some(b"payload-x86_64".as_slice())
+            );
+            assert_eq!(
+                guard_b
+                    .files
+                    .get("/srv/beta/app-aarch64.tar.gz")
+                    .map(Vec::as_slice),
+                Some(b"payload-aarch64".as_slice())
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detects_interactive_prompt_requirement_across_jump_hops() {
+        use super::{batch_requires_interactive_prompt, plan_host_upload};
+        use crate::deploy::{LinshipConfig, SshConnectOptions};
+
+        let local = temp_file("prompt-check", "app.tar.gz", b"payload");
+        let dir = local.parent().unwrap().to_path_buf();
+
+        let config = LinshipConfig::parse_str(
+            r#"
+[hosts.bastion]
+host = "10.0.0.1"
+user = "root"
+prompt_password = true
+
+[hosts.prod]
+host = "10.0.0.2"
+user = "deploy"
+remote_dir = "/srv/app"
+proxy_jump = "bastion"
+"#,
+            dir.clone(),
+        )
+        .unwrap();
+
+        let plan = plan_host_upload(&config, "prod", Some(&local), None).unwrap();
+        let interactive_opts = SshConnectOptions {
+            interactive_password: true,
+            ..SshConnectOptions::default()
+        };
+        let non_interactive_opts = SshConnectOptions {
+            interactive_password: false,
+            ..SshConnectOptions::default()
+        };
+
+        assert!(batch_requires_interactive_prompt(
+            std::slice::from_ref(&plan),
+            &interactive_opts
+        ));
+        assert!(!batch_requires_interactive_prompt(
+            &[plan],
+            &non_interactive_opts
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
