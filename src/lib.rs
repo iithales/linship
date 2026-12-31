@@ -2,6 +2,7 @@ mod artifact;
 mod builder;
 pub mod cli;
 mod config;
+pub mod deploy;
 mod metadata;
 mod package;
 mod process;

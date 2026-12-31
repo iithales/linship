@@ -1,0 +1,643 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::env;
+use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::BuildBackend;
+
+pub const DEFAULT_CONFIG_FILE: &str = "linship.toml";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum HostKeyPolicy {
+    Strict,
+    #[default]
+    AcceptNew,
+    Insecure,
+}
+
+impl HostKeyPolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Strict => "strict",
+            Self::AcceptNew => "accept-new",
+            Self::Insecure => "insecure",
+        }
+    }
+}
+
+impl fmt::Display for HostKeyPolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct BuildSection {
+    #[serde(default)]
+    pub targets: Vec<String>,
+    pub backend: Option<BuildBackend>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct PackageSection {
+    pub dist_dir: Option<PathBuf>,
+    pub bin_name: Option<String>,
+    #[serde(default)]
+    pub include_files: Vec<PathBuf>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum PortValue {
+    Integer(u16),
+    String(String),
+}
+
+impl PortValue {
+    pub fn to_u16(&self) -> Result<u16, String> {
+        match self {
+            Self::Integer(port) if *port > 0 => Ok(*port),
+            Self::Integer(port) => Err(format!("invalid SSH port `{port}`")),
+            Self::String(raw) => raw
+                .trim()
+                .parse::<u16>()
+                .ok()
+                .filter(|port| *port > 0)
+                .ok_or_else(|| format!("invalid SSH port `{raw}`")),
+        }
+    }
+}
+
+#[derive(Clone, Deserialize)]
+pub struct DeployHostConfig {
+    pub host: String,
+    pub user: Option<String>,
+    pub port: Option<PortValue>,
+    pub identity_file: Option<PathBuf>,
+    pub passphrase_env: Option<String>,
+    pub password_env: Option<String>,
+    pub password: Option<String>,
+    #[serde(default)]
+    pub prompt_password: bool,
+    pub remote_dir: Option<String>,
+    pub local_file: Option<PathBuf>,
+    pub proxy_jump: Option<String>,
+    #[serde(default)]
+    pub proxy_jumps: Vec<String>,
+    #[serde(default)]
+    pub host_key_checking: HostKeyPolicy,
+}
+
+impl fmt::Debug for DeployHostConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DeployHostConfig")
+            .field("host", &self.host)
+            .field("user", &self.user)
+            .field("port", &self.port)
+            .field("identity_file", &self.identity_file)
+            .field("passphrase_env", &self.passphrase_env)
+            .field("password_env", &self.password_env)
+            .field("password", &self.password.as_ref().map(|_| "***"))
+            .field("prompt_password", &self.prompt_password)
+            .field("remote_dir", &self.remote_dir)
+            .field("local_file", &self.local_file)
+            .field("proxy_jump", &self.proxy_jump)
+            .field("proxy_jumps", &self.proxy_jumps)
+            .field("host_key_checking", &self.host_key_checking)
+            .finish()
+    }
+}
+
+impl DeployHostConfig {
+    pub fn effective_port(&self) -> Result<u16, String> {
+        match &self.port {
+            Some(port) => port.to_u16(),
+            None => Ok(22),
+        }
+    }
+
+    pub fn effective_user(&self) -> Result<String, String> {
+        if let Some(user) = self
+            .user
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+        {
+            return Ok(user.to_string());
+        }
+
+        for var in ["USER", "USERNAME"] {
+            if let Ok(value) = env::var(var) {
+                let trimmed = value.trim();
+                if !trimmed.is_empty() {
+                    return Ok(trimmed.to_string());
+                }
+            }
+        }
+
+        Err("SSH user is not configured and USER/USERNAME env vars are unset".to_string())
+    }
+
+    pub fn resolve_password_with<F>(&self, lookup_env: F) -> Result<Option<String>, String>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        if let Some(var_name) = self
+            .password_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            let value = lookup_env(var_name).ok_or_else(|| {
+                format!("environment variable `{var_name}` referenced by `password_env` is not set")
+            })?;
+            return Ok(Some(value));
+        }
+
+        if let Some(password) = &self.password
+            && !password.is_empty()
+        {
+            return Ok(Some(password.clone()));
+        }
+
+        Ok(None)
+    }
+
+    pub fn resolve_passphrase_with<F>(&self, lookup_env: F) -> Result<Option<String>, String>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        if let Some(var_name) = self
+            .passphrase_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            let value = lookup_env(var_name).ok_or_else(|| {
+                format!(
+                    "environment variable `{var_name}` referenced by `passphrase_env` is not set"
+                )
+            })?;
+            return Ok(Some(value));
+        }
+
+        Ok(None)
+    }
+
+    pub fn auth_summary(&self) -> ResolvedAuth {
+        if let Some(identity) = &self.identity_file {
+            return ResolvedAuth::IdentityFile(identity.clone());
+        }
+        if let Some(var_name) = self
+            .password_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            return ResolvedAuth::PasswordEnv(var_name.to_string());
+        }
+        if self.password.as_deref().is_some_and(|p| !p.is_empty()) {
+            return ResolvedAuth::PasswordInline;
+        }
+        if self.prompt_password {
+            return ResolvedAuth::PasswordPrompt;
+        }
+        ResolvedAuth::DefaultKeys
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ResolvedAuth {
+    IdentityFile(PathBuf),
+    PasswordEnv(String),
+    PasswordInline,
+    PasswordPrompt,
+    DefaultKeys,
+}
+
+impl fmt::Display for ResolvedAuth {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::IdentityFile(path) => write!(f, "key({})", path.display()),
+            Self::PasswordEnv(var) => write!(f, "password(env:{var})"),
+            Self::PasswordInline => write!(f, "password(inline:***)"),
+            Self::PasswordPrompt => write!(f, "password(prompt)"),
+            Self::DefaultKeys => write!(f, "default-ssh-keys"),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ResolvedHop {
+    pub name: String,
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    pub config: DeployHostConfig,
+}
+
+impl ResolvedHop {
+    pub fn endpoint(&self) -> String {
+        if self.port == 22 {
+            format!("{}@{}", self.user, self.host)
+        } else {
+            format!("{}@{}:{}", self.user, self.host, self.port)
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct LinshipConfig {
+    #[serde(default)]
+    pub build: BuildSection,
+    #[serde(default)]
+    pub package: PackageSection,
+    #[serde(default)]
+    pub hosts: BTreeMap<String, DeployHostConfig>,
+    #[serde(skip)]
+    pub base_dir: PathBuf,
+}
+
+impl LinshipConfig {
+    pub fn from_project(project_root: impl AsRef<Path>) -> Result<Self, String> {
+        Self::from_file(project_root.as_ref().join(DEFAULT_CONFIG_FILE))
+    }
+
+    pub fn from_file(path: impl AsRef<Path>) -> Result<Self, String> {
+        let path = path.as_ref();
+        let content = fs::read_to_string(path)
+            .map_err(|error| format!("failed to read {}: {error}", path.display()))?;
+        let base_dir = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
+        Self::parse_str(&content, base_dir)
+    }
+
+    pub fn parse_str(content: &str, base_dir: PathBuf) -> Result<Self, String> {
+        let mut config: Self = toml::from_str(content)
+            .map_err(|error| format!("failed to parse {DEFAULT_CONFIG_FILE}: {error}"))?;
+        config.base_dir = base_dir;
+        config.validate()?;
+        Ok(config)
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        for (name, host) in &self.hosts {
+            if host.host.trim().is_empty() {
+                return Err(format!("host `{name}` requires a non-empty `host` field"));
+            }
+
+            if host.proxy_jump.is_some() && !host.proxy_jumps.is_empty() {
+                return Err(format!(
+                    "host `{name}` cannot define both `proxy_jump` and `proxy_jumps`"
+                ));
+            }
+
+            host.effective_port()
+                .map_err(|err| format!("host `{name}`: {err}"))?;
+
+            if let Some(proxy_jump) = &host.proxy_jump {
+                self.validate_host_ref(name, proxy_jump)?;
+            }
+
+            for proxy_jump in &host.proxy_jumps {
+                self.validate_host_ref(name, proxy_jump)?;
+            }
+
+            if let Some(remote_dir) = &host.remote_dir {
+                normalize_remote_dir(remote_dir).map_err(|err| format!("host `{name}`: {err}"))?;
+            }
+
+            self.resolve_proxy_names(name)?;
+        }
+
+        Ok(())
+    }
+
+    pub fn hosts_with_local_file(&self) -> Vec<String> {
+        self.hosts
+            .iter()
+            .filter(|(_, host)| host.local_file.is_some())
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
+    pub fn hosts_with_remote_dir(&self) -> Vec<String> {
+        self.hosts
+            .iter()
+            .filter(|(_, host)| host.remote_dir.is_some())
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
+    /// Resolve all hops in connection order: `[jump_1, jump_2, ..., target]`.
+    pub fn resolve_hop_chain(&self, host_name: &str) -> Result<Vec<ResolvedHop>, String> {
+        let mut names = self.resolve_proxy_names(host_name)?;
+        names.push(host_name.to_string());
+
+        let mut hops = Vec::with_capacity(names.len());
+        for name in names {
+            let host_cfg = self
+                .hosts
+                .get(&name)
+                .ok_or_else(|| format!("host `{name}` is not defined"))?;
+            let port = host_cfg
+                .effective_port()
+                .map_err(|err| format!("host `{name}`: {err}"))?;
+            let user = host_cfg
+                .effective_user()
+                .map_err(|err| format!("host `{name}`: {err}"))?;
+            hops.push(ResolvedHop {
+                name,
+                host: host_cfg.host.trim().to_string(),
+                port,
+                user,
+                config: host_cfg.clone(),
+            });
+        }
+
+        Ok(hops)
+    }
+
+    pub fn resolve_local_file(
+        &self,
+        host_name: &str,
+        override_file: Option<&Path>,
+    ) -> Result<PathBuf, String> {
+        let raw_path = if let Some(path) = override_file {
+            path.to_path_buf()
+        } else {
+            let host = self
+                .hosts
+                .get(host_name)
+                .ok_or_else(|| format!("host `{host_name}` is not defined"))?;
+            host.local_file
+                .clone()
+                .ok_or_else(|| format!("host `{host_name}` requires `local_file` or `--file`"))?
+        };
+
+        let resolved = if raw_path.is_absolute() {
+            raw_path
+        } else {
+            self.base_dir.join(raw_path)
+        };
+
+        if resolved.is_file() {
+            Ok(resolved)
+        } else {
+            Err(format!(
+                "local file for host `{host_name}` does not exist or is not a file: {}",
+                resolved.display()
+            ))
+        }
+    }
+
+    fn validate_host_ref(&self, host_name: &str, ref_name: &str) -> Result<(), String> {
+        if self.hosts.contains_key(ref_name) {
+            Ok(())
+        } else {
+            Err(format!(
+                "host `{host_name}` references missing proxy jump `{ref_name}`"
+            ))
+        }
+    }
+
+    fn resolve_proxy_names(&self, host_name: &str) -> Result<Vec<String>, String> {
+        let mut seen = BTreeSet::new();
+        let mut route = Vec::new();
+        self.resolve_proxy_names_inner(host_name, &mut seen, &mut route)?;
+        Ok(route)
+    }
+
+    fn resolve_proxy_names_inner(
+        &self,
+        host_name: &str,
+        seen: &mut BTreeSet<String>,
+        route: &mut Vec<String>,
+    ) -> Result<(), String> {
+        if !seen.insert(host_name.to_string()) {
+            return Err(format!("proxy jump cycle detected at `{host_name}`"));
+        }
+
+        let host = self
+            .hosts
+            .get(host_name)
+            .ok_or_else(|| format!("host `{host_name}` is not defined"))?;
+
+        for proxy_name in direct_proxy_names(host) {
+            self.resolve_proxy_names_inner(&proxy_name, seen, route)?;
+            if !route.iter().any(|existing| existing == &proxy_name) {
+                route.push(proxy_name);
+            }
+        }
+
+        seen.remove(host_name);
+        Ok(())
+    }
+}
+
+fn direct_proxy_names(host: &DeployHostConfig) -> Vec<String> {
+    match &host.proxy_jump {
+        Some(proxy) if !proxy.trim().is_empty() => vec![proxy.clone()],
+        _ => host.proxy_jumps.clone(),
+    }
+}
+
+pub fn normalize_remote_dir(remote_dir: &str) -> Result<String, String> {
+    let trimmed = remote_dir.trim();
+    if trimmed.is_empty() {
+        return Err("remote_dir cannot be empty".to_string());
+    }
+
+    if trimmed == "/" {
+        return Ok("/".to_string());
+    }
+
+    let collapsed = trimmed.trim_end_matches('/');
+    if collapsed.is_empty() {
+        Ok("/".to_string())
+    } else {
+        Ok(collapsed.to_string())
+    }
+}
+
+pub fn normalize_remote_file_path(remote_dir: &str, file_name: &str) -> Result<String, String> {
+    let file_name = file_name.trim();
+    if file_name.is_empty() || file_name.contains('/') || file_name.contains('\\') {
+        return Err(format!("invalid remote file name `{file_name}`"));
+    }
+
+    let dir = normalize_remote_dir(remote_dir)?;
+    if dir == "/" {
+        Ok(format!("/{file_name}"))
+    } else {
+        Ok(format!("{dir}/{file_name}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::{
+        HostKeyPolicy, LinshipConfig, ResolvedAuth, normalize_remote_dir,
+        normalize_remote_file_path,
+    };
+
+    #[test]
+    fn parses_full_linship_toml_and_redacts_password_in_debug() {
+        let toml = r#"
+[build]
+targets = ["x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"]
+backend = "zigbuild"
+
+[package]
+dist_dir = "out"
+bin_name = "demo"
+include_files = ["config/app.toml"]
+
+[hosts.jump]
+host = "10.0.0.1"
+user = "root"
+password_env = "JUMP_PASS"
+host_key_checking = "strict"
+
+[hosts.prod]
+host = "10.0.0.2"
+user = "deploy"
+port = "2222"
+password = "super-secret-value"
+remote_dir = "/srv/app/"
+local_file = "dist/demo.tar.gz"
+proxy_jump = "jump"
+"#;
+        let config = LinshipConfig::parse_str(toml, PathBuf::from(".")).unwrap();
+
+        assert_eq!(config.build.targets.len(), 2);
+        assert_eq!(config.package.bin_name.as_deref(), Some("demo"));
+
+        let jump = &config.hosts["jump"];
+        assert_eq!(jump.host_key_checking, HostKeyPolicy::Strict);
+        assert_eq!(
+            jump.auth_summary(),
+            ResolvedAuth::PasswordEnv("JUMP_PASS".to_string())
+        );
+
+        let prod = &config.hosts["prod"];
+        assert_eq!(prod.effective_port().unwrap(), 2222);
+        assert_eq!(prod.host_key_checking, HostKeyPolicy::AcceptNew);
+        let debug_output = format!("{prod:?}");
+        assert!(!debug_output.contains("super-secret-value"));
+        assert!(debug_output.contains("***"));
+    }
+
+    #[test]
+    fn resolves_password_from_env_lookup() {
+        let config = LinshipConfig::parse_str(
+            r#"
+[hosts.web]
+host = "web.example.com"
+user = "ops"
+password_env = "WEB_SSH_PASS"
+"#,
+            PathBuf::from("."),
+        )
+        .unwrap();
+
+        let web = &config.hosts["web"];
+        let resolved = web
+            .resolve_password_with(|name| {
+                if name == "WEB_SSH_PASS" {
+                    Some("from-env".to_string())
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        assert_eq!(resolved.as_deref(), Some("from-env"));
+
+        let missing = web.resolve_password_with(|_| None).unwrap_err();
+        assert!(missing.contains("WEB_SSH_PASS"));
+    }
+
+    #[test]
+    fn resolves_multi_hop_chain_including_password_jumps() {
+        let config = LinshipConfig::parse_str(
+            r#"
+[hosts.jump-a]
+host = "jump-a.local"
+user = "root"
+port = 2201
+password_env = "JUMP_A_PASS"
+
+[hosts.jump-b]
+host = "jump-b.local"
+user = "ops"
+proxy_jump = "jump-a"
+
+[hosts.target]
+host = "target.local"
+user = "deploy"
+port = 2222
+remote_dir = "/srv/app"
+proxy_jump = "jump-b"
+"#,
+            PathBuf::from("."),
+        )
+        .unwrap();
+
+        let hops = config.resolve_hop_chain("target").unwrap();
+        let endpoints: Vec<String> = hops.iter().map(|hop| hop.endpoint()).collect();
+        assert_eq!(
+            vec![
+                "root@jump-a.local:2201",
+                "ops@jump-b.local",
+                "deploy@target.local:2222"
+            ],
+            endpoints
+        );
+    }
+
+    #[test]
+    fn detects_proxy_jump_cycles() {
+        let err = LinshipConfig::parse_str(
+            r#"
+[hosts.a]
+host = "a.local"
+user = "u"
+proxy_jump = "b"
+
+[hosts.b]
+host = "b.local"
+user = "u"
+proxy_jump = "a"
+"#,
+            PathBuf::from("."),
+        )
+        .unwrap_err();
+
+        assert!(err.contains("proxy jump cycle detected"));
+    }
+
+    #[test]
+    fn normalizes_root_and_nested_remote_paths() {
+        assert_eq!(normalize_remote_dir("/").unwrap(), "/");
+        assert_eq!(normalize_remote_dir("///").unwrap(), "/");
+        assert_eq!(normalize_remote_dir("/srv/app/").unwrap(), "/srv/app");
+        assert_eq!(
+            normalize_remote_file_path("/", "app.tar.gz").unwrap(),
+            "/app.tar.gz"
+        );
+        assert_eq!(
+            normalize_remote_file_path("/srv/app/", "app.tar.gz").unwrap(),
+            "/srv/app/app.tar.gz"
+        );
+        assert!(normalize_remote_dir("   ").is_err());
+    }
+}
