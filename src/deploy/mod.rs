@@ -5,8 +5,8 @@ pub mod ssh;
 
 pub use config::{
     BuildSection, DEFAULT_CONFIG_FILE, DeployHostConfig, DeploySection, HostKeyPolicy,
-    LinshipConfig, PackageSection, PortValue, ResolvedAuth, ResolvedHop, normalize_remote_dir,
-    normalize_remote_file_path,
+    LinshipConfig, PackageSection, PortValue, PostUploadCommands, ResolvedAuth, ResolvedHop,
+    normalize_remote_dir, normalize_remote_file_path, render_post_upload_command,
 };
 pub use known_hosts::{default_known_hosts_path, verify_host_key};
 pub use sftp::{
@@ -18,4 +18,4 @@ pub use sftp::{
     upload_plans_over_connection, upload_plans_over_connection_with_progress,
     upload_via_sftp_session, upload_via_sftp_session_with_progress, validate_upload_plans,
 };
-pub use ssh::{SshConnectOptions, SshConnection, connect_hops, connect_host};
+pub use ssh::{RemoteExecOutput, SshConnectOptions, SshConnection, connect_hops, connect_host};

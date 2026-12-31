@@ -14,6 +14,7 @@ use tokio::task::JoinSet;
 
 use crate::deploy::config::{
     LinshipConfig, ResolvedHop, normalize_remote_dir, normalize_remote_file_path,
+    render_post_upload_command,
 };
 use crate::deploy::ssh::{SshConnectOptions, SshConnection, connect_hops};
 
@@ -29,6 +30,7 @@ pub struct UploadPlan {
     pub remote_dir: String,
     pub remote_path: String,
     pub file_mode: u32,
+    pub post_upload: Vec<String>,
 }
 
 impl UploadPlan {
@@ -209,6 +211,17 @@ pub fn plan_host_upload(
         })?;
     let remote_path = normalize_remote_file_path(&remote_dir, file_name)?;
     let file_mode = infer_remote_mode(&local_file);
+    let post_upload = host
+        .post_upload
+        .as_ref()
+        .map(|hooks| {
+            hooks
+                .commands()
+                .into_iter()
+                .map(|cmd| render_post_upload_command(cmd, &remote_path, &remote_dir, file_name))
+                .collect()
+        })
+        .unwrap_or_default();
 
     Ok(UploadPlan {
         host_name: host_name.to_string(),
@@ -217,6 +230,7 @@ pub fn plan_host_upload(
         remote_dir,
         remote_path,
         file_mode,
+        post_upload,
     })
 }
 
@@ -308,6 +322,17 @@ pub async fn upload_plans_over_connection_with_progress(
 
     if let Some(error) = upload_err {
         return Err(error);
+    }
+
+    for plan in plans {
+        for command in &plan.post_upload {
+            conn.exec_checked(command, true).await.map_err(|error| {
+                format!(
+                    "post_upload hook failed on host `{}` after uploading `{}`: {error}",
+                    plan.host_name, plan.remote_path
+                )
+            })?;
+        }
     }
 
     Ok(outcomes)
@@ -1266,6 +1291,7 @@ mod tests {
         fs_state: Arc<Mutex<MockFsState>>,
         ssh_connections: Arc<std::sync::atomic::AtomicUsize>,
         sftp_sessions: Arc<std::sync::atomic::AtomicUsize>,
+        exec_commands: Arc<Mutex<Vec<String>>>,
         channels: Arc<Mutex<HashMap<russh::ChannelId, russh::Channel<russh::server::Msg>>>>,
     }
 
@@ -1281,6 +1307,7 @@ mod tests {
                 fs_state: Arc::clone(&self.fs_state),
                 ssh_connections: Arc::clone(&self.ssh_connections),
                 sftp_sessions: Arc::clone(&self.sftp_sessions),
+                exec_commands: Arc::clone(&self.exec_commands),
                 channels: Arc::new(Mutex::new(HashMap::new())),
             }
         }
@@ -1336,6 +1363,25 @@ mod tests {
             session.channel_failure(channel_id)?;
             Ok(())
         }
+
+        async fn exec_request(
+            &mut self,
+            channel: russh::ChannelId,
+            data: &[u8],
+            session: &mut russh::server::Session,
+        ) -> Result<(), Self::Error> {
+            let cmd = String::from_utf8_lossy(data).to_string();
+            self.exec_commands.lock().unwrap().push(cmd.clone());
+            session.channel_success(channel)?;
+            if cmd.contains("exit 1") {
+                session.exit_status_request(channel, 1)?;
+            } else {
+                session.exit_status_request(channel, 0)?;
+            }
+            session.eof(channel)?;
+            session.close(channel)?;
+            Ok(())
+        }
     }
 
     async fn spawn_mock_ssh_sftp(
@@ -1346,6 +1392,7 @@ mod tests {
         Arc<Mutex<MockFsState>>,
         Arc<std::sync::atomic::AtomicUsize>,
         Arc<std::sync::atomic::AtomicUsize>,
+        Arc<Mutex<Vec<String>>>,
     ) {
         use russh::keys::ssh_key::rand_core::OsRng;
         use russh::keys::{Algorithm, PrivateKey};
@@ -1357,6 +1404,7 @@ mod tests {
         }));
         let ssh_connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let sftp_sessions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let exec_commands = Arc::new(Mutex::new(Vec::new()));
 
         let host_key = PrivateKey::random(&mut OsRng, Algorithm::Ed25519).unwrap();
         let config = Arc::new(russh::server::Config {
@@ -1372,13 +1420,20 @@ mod tests {
             fs_state: Arc::clone(&fs_state),
             ssh_connections: Arc::clone(&ssh_connections),
             sftp_sessions: Arc::clone(&sftp_sessions),
+            exec_commands: Arc::clone(&exec_commands),
             channels: Arc::new(Mutex::new(HashMap::new())),
         };
         tokio::spawn(async move {
             let _ = srv.run_on_socket(config, &listener).await;
         });
 
-        (port, fs_state, ssh_connections, sftp_sessions)
+        (
+            port,
+            fs_state,
+            ssh_connections,
+            sftp_sessions,
+            exec_commands,
+        )
     }
 
     #[tokio::test]
@@ -1401,8 +1456,10 @@ mod tests {
         fs::write(&file_a, b"payload-x86_64").unwrap();
         fs::write(&file_b, b"payload-aarch64").unwrap();
 
-        let (port_a, state_a, conns_a, sftps_a) = spawn_mock_ssh_sftp("deploy", "pw-a").await;
-        let (port_b, state_b, conns_b, sftps_b) = spawn_mock_ssh_sftp("deploy", "pw-b").await;
+        let (port_a, state_a, conns_a, sftps_a, exec_a) =
+            spawn_mock_ssh_sftp("deploy", "pw-a").await;
+        let (port_b, state_b, conns_b, sftps_b, _exec_b) =
+            spawn_mock_ssh_sftp("deploy", "pw-b").await;
 
         let config = LinshipConfig::parse_str(
             &format!(
@@ -1414,6 +1471,7 @@ user = "deploy"
 password = "pw-a"
 remote_dir = "/srv/alpha"
 host_key_checking = "insecure"
+post_upload = "echo deployed {{file_name}} to {{remote_dir}}"
 
 [hosts.beta]
 host = "127.0.0.1"
@@ -1498,6 +1556,16 @@ host_key_checking = "insecure"
                 Some(b"payload-aarch64".as_slice())
             );
         }
+
+        // Verify post_upload hooks ran over the existing alpha SSH connection
+        let executed = exec_a.lock().unwrap();
+        assert_eq!(
+            *executed,
+            vec![
+                "echo deployed app-x86_64.tar.gz to /srv/alpha".to_string(),
+                "echo deployed app-aarch64.tar.gz to /srv/alpha".to_string(),
+            ]
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

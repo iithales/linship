@@ -76,6 +76,9 @@ remote_dir = "/srv/app"
 proxy_jump = "jump-bastion"
 # For multiple jump hosts, use: proxy_jumps = ["jump-a", "jump-b"]
 host_key_checking = "accept-new"
+# Optional remote command(s) executed over the existing SSH session after upload succeeds.
+# Supports {remote_path}, {remote_dir}, and {file_name} placeholders.
+# post_upload = ["tar -xzf {remote_path} -C {remote_dir}", "systemctl restart my-app"]
 "#;
 
 #[derive(Debug, Parser)]
@@ -276,6 +279,10 @@ pub struct ReleaseArgs {
     /// Upload the raw Linux binary instead of the `.tar.gz` archive when `--upload` is enabled.
     #[arg(long)]
     pub upload_binary: bool,
+
+    /// Also upload the `.tar.gz.sha256` checksum sidecar file alongside each archive when `--upload` is enabled.
+    #[arg(long)]
+    pub upload_checksum: bool,
 
     /// Preview release and upload actions without executing builds or SSH uploads.
     #[arg(long)]
@@ -662,16 +669,17 @@ fn run_release(args: ReleaseArgs) -> Result<(), String> {
         return Ok(());
     }
 
-    let artifacts: Vec<(String, PathBuf)> = if plan.targets.len() == 1 {
+    let artifacts: Vec<(String, PathBuf, Option<PathBuf>)> = if plan.targets.len() == 1 {
         let output = release_linux(&plan.release_config)?;
-        vec![(
-            output.build.target,
-            if args.upload_binary {
-                output.build.binary_path
-            } else {
-                output.package.archive_path
-            },
-        )]
+        let (primary, checksum) = if args.upload_binary {
+            (output.build.binary_path, None)
+        } else {
+            (
+                output.package.archive_path,
+                args.upload_checksum.then_some(output.package.checksum_path),
+            )
+        };
+        vec![(output.build.target, primary, checksum)]
     } else {
         let multi = release_linux_targets(&plan.release_config, &plan.targets)?;
         println!(
@@ -682,12 +690,16 @@ fn run_release(args: ReleaseArgs) -> Result<(), String> {
             .releases
             .into_iter()
             .map(|release| {
-                let path = if args.upload_binary {
-                    release.build.binary_path
+                if args.upload_binary {
+                    (release.build.target, release.build.binary_path, None)
                 } else {
-                    release.package.archive_path
-                };
-                (release.build.target, path)
+                    (
+                        release.build.target,
+                        release.package.archive_path,
+                        args.upload_checksum
+                            .then_some(release.package.checksum_path),
+                    )
+                }
             })
             .collect()
     };
@@ -699,7 +711,7 @@ fn run_release(args: ReleaseArgs) -> Result<(), String> {
             )
         })?;
         let hosts = select_upload_hosts(cfg, &args.hosts, true)?;
-        let upload_plans = build_release_upload_plans(cfg, &hosts, &artifacts)?;
+        let upload_plans = build_release_upload_plans_with_checksums(cfg, &hosts, &artifacts)?;
         execute_upload_plans(
             cfg,
             &upload_plans,
@@ -754,14 +766,19 @@ pub fn select_upload_hosts(
 }
 
 pub fn render_upload_plan(plan: &UploadPlan) -> String {
-    format!(
+    let base = format!(
         "[dry-run] {}: {} -> {} (mode {:o}) via {}",
         plan.host_name,
         plan.local_file.display(),
         plan.remote_path,
         plan.file_mode,
         plan.route_display()
-    )
+    );
+    if plan.post_upload.is_empty() {
+        base
+    } else {
+        format!("{base} | post_upload: [{}]", plan.post_upload.join(" && "))
+    }
 }
 
 pub fn build_release_upload_plans(
@@ -769,14 +786,33 @@ pub fn build_release_upload_plans(
     hosts: &[String],
     artifacts: &[(String, PathBuf)],
 ) -> Result<Vec<UploadPlan>, String> {
+    let wrapped: Vec<(String, PathBuf, Option<PathBuf>)> = artifacts
+        .iter()
+        .map(|(target, path)| (target.clone(), path.clone(), None))
+        .collect();
+    build_release_upload_plans_with_checksums(config, hosts, &wrapped)
+}
+
+pub fn build_release_upload_plans_with_checksums(
+    config: &LinshipConfig,
+    hosts: &[String],
+    artifacts: &[(String, PathBuf, Option<PathBuf>)],
+) -> Result<Vec<UploadPlan>, String> {
     let mut upload_plans = Vec::new();
-    for (target, artifact) in artifacts {
+    for (target, artifact, checksum) in artifacts {
         for host in hosts {
             let host_cfg = config
                 .hosts
                 .get(host)
                 .ok_or_else(|| format!("host `{host}` is not defined in config"))?;
             if host_cfg.matches_target(target) {
+                if let Some(checksum_path) = checksum {
+                    let mut checksum_plan =
+                        plan_host_upload(config, host, Some(checksum_path), None)?;
+                    // Sidecar checksum uploads do not re-trigger post_upload hooks.
+                    checksum_plan.post_upload.clear();
+                    upload_plans.push(checksum_plan);
+                }
                 upload_plans.push(plan_host_upload(config, host, Some(artifact), None)?);
             }
         }
@@ -785,7 +821,7 @@ pub fn build_release_upload_plans(
     if upload_plans.is_empty() {
         let target_list: Vec<&str> = artifacts
             .iter()
-            .map(|(target, _)| target.as_str())
+            .map(|(target, _, _)| target.as_str())
             .collect();
         return Err(format!(
             "no selected hosts ({}) match the built target(s) [{}]",
@@ -1092,6 +1128,52 @@ proxy_jump = "jump"
         assert!(rendered.contains("deploy@10.0.0.2:2222"));
         assert!(!rendered.contains("jump-super-secret"));
         assert!(!rendered.contains("prod-super-secret"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dry_run_renders_post_upload_hooks_and_checksum_sidecar_skips_hooks() {
+        use super::build_release_upload_plans_with_checksums;
+
+        let dir = temp_dir("post-upload-dry-run");
+        let archive = dir.join("app.tar.gz");
+        let checksum = dir.join("app.tar.gz.sha256");
+        fs::write(&archive, b"archive").unwrap();
+        fs::write(&checksum, b"deadbeef  app.tar.gz\n").unwrap();
+
+        let config = LinshipConfig::parse_str(
+            r#"
+[hosts.prod]
+host = "10.0.0.2"
+user = "deploy"
+remote_dir = "/srv/app"
+post_upload = ["cd {remote_dir} && sha256sum -c {file_name}.sha256", "systemctl restart app"]
+"#,
+            dir.clone(),
+        )
+        .unwrap();
+
+        let plans = build_release_upload_plans_with_checksums(
+            &config,
+            &["prod".to_string()],
+            &[(
+                "x86_64-unknown-linux-musl".to_string(),
+                archive,
+                Some(checksum),
+            )],
+        )
+        .unwrap();
+        assert_eq!(plans.len(), 2);
+        // Checksum uploaded first without triggering hooks
+        assert!(plans[0].remote_path.ends_with(".sha256"));
+        assert!(plans[0].post_upload.is_empty());
+        // Archive carries rendered hooks
+        assert!(plans[1].remote_path.ends_with("app.tar.gz"));
+        let rendered = render_upload_plan(&plans[1]);
+        assert!(rendered.contains("post_upload:"));
+        assert!(rendered.contains("sha256sum -c app.tar.gz.sha256"));
+        assert!(rendered.contains("systemctl restart app"));
 
         let _ = fs::remove_dir_all(&dir);
     }

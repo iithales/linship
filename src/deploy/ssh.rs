@@ -1,4 +1,5 @@
 use std::env;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -6,7 +7,7 @@ use std::time::Duration;
 use russh::client::{self, AuthResult, Config, Handle, Handler, KeyboardInteractiveAuthResponse};
 use russh::keys::agent::client::AgentClient;
 use russh::keys::{PrivateKeyWithHashAlg, PublicKey, load_secret_key};
-use russh::{Disconnect, Preferred};
+use russh::{ChannelMsg, Disconnect, Preferred};
 use zeroize::Zeroizing;
 
 use crate::deploy::config::{HostKeyPolicy, LinshipConfig, ResolvedHop};
@@ -88,6 +89,13 @@ impl Handler for SshHandler {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteExecOutput {
+    pub exit_status: u32,
+    pub stdout: String,
+    pub stderr: String,
+}
+
 pub struct SshConnection {
     session: Handle<SshHandler>,
     jump_sessions: Vec<Handle<SshHandler>>,
@@ -100,6 +108,87 @@ impl SshConnection {
 
     pub fn session_mut(&mut self) -> &mut Handle<SshHandler> {
         &mut self.session
+    }
+
+    pub async fn exec(&self, command: &str) -> Result<RemoteExecOutput, String> {
+        self.exec_internal(command, false).await
+    }
+
+    pub async fn exec_checked(
+        &self,
+        command: &str,
+        stream_output: bool,
+    ) -> Result<RemoteExecOutput, String> {
+        let output = self.exec_internal(command, stream_output).await?;
+        if output.exit_status == 0 {
+            Ok(output)
+        } else {
+            let detail = if !output.stderr.trim().is_empty() {
+                format!(": {}", output.stderr.trim())
+            } else if !output.stdout.trim().is_empty() {
+                format!(": {}", output.stdout.trim())
+            } else {
+                String::new()
+            };
+            Err(format!(
+                "remote command `{command}` exited with status {}{detail}",
+                output.exit_status
+            ))
+        }
+    }
+
+    async fn exec_internal(
+        &self,
+        command: &str,
+        stream_output: bool,
+    ) -> Result<RemoteExecOutput, String> {
+        let mut channel = self
+            .session
+            .channel_open_session()
+            .await
+            .map_err(|error| format!("failed to open SSH session channel for exec: {error}"))?;
+        channel
+            .exec(true, command)
+            .await
+            .map_err(|error| format!("failed to execute remote command `{command}`: {error}"))?;
+
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let mut exit_status: Option<u32> = None;
+
+        while let Some(msg) = channel.wait().await {
+            match msg {
+                ChannelMsg::Data { data } => {
+                    if stream_output {
+                        let mut out = std::io::stdout();
+                        let _ = out.write_all(&data);
+                        let _ = out.flush();
+                    }
+                    stdout.extend_from_slice(&data);
+                }
+                ChannelMsg::ExtendedData { data, ext: 1 } => {
+                    if stream_output {
+                        let mut err = std::io::stderr();
+                        let _ = err.write_all(&data);
+                        let _ = err.flush();
+                    }
+                    stderr.extend_from_slice(&data);
+                }
+                ChannelMsg::ExitStatus {
+                    exit_status: status,
+                } => {
+                    exit_status = Some(status);
+                }
+                ChannelMsg::Close => break,
+                _ => {}
+            }
+        }
+
+        Ok(RemoteExecOutput {
+            exit_status: exit_status.unwrap_or(0),
+            stdout: String::from_utf8_lossy(&stdout).to_string(),
+            stderr: String::from_utf8_lossy(&stderr).to_string(),
+        })
     }
 
     pub async fn close(self) -> Result<(), String> {
@@ -772,11 +861,21 @@ mod tests {
         async fn exec_request(
             &mut self,
             channel: ChannelId,
-            _data: &[u8],
+            data: &[u8],
             session: &mut Session,
         ) -> Result<(), Self::Error> {
+            let cmd = String::from_utf8_lossy(data);
             session.channel_success(channel)?;
-            session.exit_status_request(channel, 0)?;
+            if cmd.contains("fail-cmd") {
+                session.extended_data(channel, 1, russh::CryptoVec::from_slice(b"boom\n"))?;
+                session.exit_status_request(channel, 42)?;
+            } else {
+                session.data(
+                    channel,
+                    russh::CryptoVec::from_slice(format!("ran:{cmd}\n").as_bytes()),
+                )?;
+                session.exit_status_request(channel, 0)?;
+            }
             session.eof(channel)?;
             session.close(channel)?;
             Ok(())
@@ -1129,6 +1228,55 @@ host_key_checking = "accept-new"
         unsafe {
             std::env::remove_var(&env_var);
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn executes_remote_commands_and_checks_exit_status() {
+        let dir = temp_dir("remote-exec");
+        let kh_path = dir.join("known_hosts");
+
+        let port = spawn_mock_server(MockSshServer {
+            expected_user: "deploy".to_string(),
+            expected_password: Some("pw".to_string()),
+            kbd_interactive_password: None,
+            expected_pubkey: None,
+            allow_forwarding: false,
+        })
+        .await;
+
+        let config = LinshipConfig::parse_str(
+            &format!(
+                r#"
+[hosts.target]
+host = "127.0.0.1"
+port = {port}
+user = "deploy"
+password = "pw"
+host_key_checking = "accept-new"
+"#
+            ),
+            dir.clone(),
+        )
+        .unwrap();
+
+        let options = SshConnectOptions {
+            known_hosts_path: Some(kh_path),
+            interactive_password: false,
+            use_ssh_agent: false,
+            ..SshConnectOptions::default()
+        };
+
+        let conn = connect_host(&config, "target", &options).await.unwrap();
+        let ok_out = conn.exec_checked("echo hello", false).await.unwrap();
+        assert_eq!(ok_out.exit_status, 0);
+        assert_eq!(ok_out.stdout.trim(), "ran:echo hello");
+
+        let err = conn.exec_checked("fail-cmd", false).await.unwrap_err();
+        assert!(err.contains("status 42"));
+        assert!(err.contains("boom"));
+
+        conn.close().await.unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
 }

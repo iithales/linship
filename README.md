@@ -150,6 +150,7 @@ remote_dir = "/srv/app"
 proxy_jump = "jump-bastion"
 # For multi-hop chains: proxy_jumps = ["jump-a", "jump-b"]
 host_key_checking = "accept-new"   # "strict" | "accept-new" | "insecure"
+# post_upload = ["cd {remote_dir} && sha256sum -c {file_name}.sha256", "systemctl restart my-app"]
 ```
 
 ### Environment Variable Overrides

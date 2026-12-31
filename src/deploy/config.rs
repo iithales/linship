@@ -74,6 +74,35 @@ pub struct DeploySection {
     pub keepalive_interval_secs: Option<u64>,
     pub keepalive_max: Option<usize>,
     pub known_hosts: Option<PathBuf>,
+    pub post_upload: Option<PostUploadCommands>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum PostUploadCommands {
+    Single(String),
+    Multiple(Vec<String>),
+}
+
+impl PostUploadCommands {
+    pub fn commands(&self) -> Vec<&str> {
+        match self {
+            Self::Single(cmd) => vec![cmd.as_str()],
+            Self::Multiple(cmds) => cmds.iter().map(String::as_str).collect(),
+        }
+    }
+}
+
+pub fn render_post_upload_command(
+    template: &str,
+    remote_path: &str,
+    remote_dir: &str,
+    file_name: &str,
+) -> String {
+    template
+        .replace("{remote_path}", remote_path)
+        .replace("{remote_dir}", remote_dir)
+        .replace("{file_name}", file_name)
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -125,6 +154,7 @@ pub struct DeployHostConfig {
     pub keepalive_interval_secs: Option<u64>,
     pub keepalive_max: Option<usize>,
     pub known_hosts: Option<PathBuf>,
+    pub post_upload: Option<PostUploadCommands>,
 }
 
 impl fmt::Debug for DeployHostConfig {
@@ -150,6 +180,7 @@ impl fmt::Debug for DeployHostConfig {
             .field("keepalive_interval_secs", &self.keepalive_interval_secs)
             .field("keepalive_max", &self.keepalive_max)
             .field("known_hosts", &self.known_hosts)
+            .field("post_upload", &self.post_upload)
             .finish()
     }
 }
@@ -421,6 +452,17 @@ impl LinshipConfig {
                 host.inactivity_timeout_secs,
                 host.keepalive_max,
             )?;
+
+            if let Some(post_upload) = &host.post_upload
+                && post_upload
+                    .commands()
+                    .iter()
+                    .any(|command| command.trim().is_empty())
+            {
+                return Err(format!(
+                    "host `{name}` cannot contain an empty command in `post_upload`"
+                ));
+            }
 
             self.resolve_proxy_names(name)?;
         }
@@ -997,5 +1039,56 @@ known_hosts = "/etc/ssh/custom_known_hosts"
             LinshipConfig::parse_str("[deploy]\nconnect_timeout_secs = 0", PathBuf::from("."))
                 .unwrap_err();
         assert!(zero_err.contains("connect_timeout_secs"));
+    }
+
+    #[test]
+    fn parses_and_renders_post_upload_commands() {
+        use super::render_post_upload_command;
+
+        let config = LinshipConfig::parse_str(
+            r#"
+[hosts.single]
+host = "10.0.0.1"
+user = "deploy"
+post_upload = "tar -xzf {remote_path} -C {remote_dir}"
+
+[hosts.multi]
+host = "10.0.0.2"
+user = "deploy"
+post_upload = ["cd {remote_dir} && sha256sum -c {file_name}.sha256", "systemctl restart demo"]
+"#,
+            PathBuf::from("."),
+        )
+        .unwrap();
+
+        let single_cmds = config.hosts["single"]
+            .post_upload
+            .as_ref()
+            .unwrap()
+            .commands();
+        assert_eq!(single_cmds, vec!["tar -xzf {remote_path} -C {remote_dir}"]);
+        assert_eq!(
+            render_post_upload_command(
+                single_cmds[0],
+                "/srv/app/demo.tar.gz",
+                "/srv/app",
+                "demo.tar.gz"
+            ),
+            "tar -xzf /srv/app/demo.tar.gz -C /srv/app"
+        );
+
+        let multi_cmds = config.hosts["multi"]
+            .post_upload
+            .as_ref()
+            .unwrap()
+            .commands();
+        assert_eq!(multi_cmds.len(), 2);
+
+        let empty_err = LinshipConfig::parse_str(
+            "[hosts.bad]\nhost = \"10.0.0.3\"\npost_upload = \"   \"",
+            PathBuf::from("."),
+        )
+        .unwrap_err();
+        assert!(empty_err.contains("post_upload"));
     }
 }
