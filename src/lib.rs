@@ -7,7 +7,6 @@ mod metadata;
 mod package;
 mod process;
 mod release;
-mod remote;
 
 pub use artifact::BuildOutput;
 pub use builder::{build_linux, build_linux_with_status};
@@ -16,14 +15,16 @@ pub use config::{
     LINUX_MUSL_X86_64_TARGET, RELEASE_PROFILE, ReleaseConfig, SUPPORTED_LINUX_MUSL_TARGETS,
     default_linux_musl_targets,
 };
+pub use deploy::{
+    BuildSection, DEFAULT_CONFIG_FILE, DeployHostConfig, HostKeyPolicy, LinshipConfig,
+    PackageSection, PortValue, ResolvedAuth, ResolvedHop, SshConnectOptions, SshConnection,
+    UploadOutcome, UploadPlan, connect_hops, connect_host, default_known_hosts_path,
+    ensure_remote_dir, normalize_remote_dir, normalize_remote_file_path, plan_host_upload,
+    remote_dir_ancestors, upload_host, upload_over_connection, upload_via_sftp_session,
+    verify_host_key,
+};
 pub use package::{PackageOutput, package_linux};
 pub use release::{
     MultiReleaseOutput, ReleaseOutput, build_linux_artifact, package_linux_targets, release_linux,
     release_linux_targets,
-};
-pub use remote::{
-    DEFAULT_REMOTE_CONFIG_FILE, FileUploadOutput, HostConfig, PreparedCommand, RemoteBackend,
-    RemoteCommandOptions, RemoteConfig, ensure_windows_plink_installed, prepare_file_upload,
-    prepare_file_upload_with_options, upload_configured_files,
-    upload_configured_files_with_options, upload_host_file, upload_host_file_with_options,
 };

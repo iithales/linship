@@ -1,8 +1,12 @@
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use clap::{Args, Parser, Subcommand};
 
+use crate::deploy::{
+    DEFAULT_CONFIG_FILE, LinshipConfig, SshConnectOptions, UploadPlan, plan_host_upload,
+    upload_host,
+};
 use crate::{
     BuildBackend, BuildConfig, LINUX_MUSL_TARGET, ReleaseConfig, build_linux, package_linux,
 };
@@ -24,7 +28,7 @@ pub enum Command {
     Build(BuildArgs),
     /// Package an already-built Linux musl binary into a release archive.
     Package(PackageArgs),
-    /// Upload build or release artifacts to configured remote hosts.
+    /// Upload build or release artifacts to configured remote hosts over native SSH/SFTP.
     Upload(UploadArgs),
     /// Build, package, and optionally upload Linux musl release artifacts.
     Release(ReleaseArgs),
@@ -72,15 +76,23 @@ pub struct PackageArgs {
 
 #[derive(Debug, Args)]
 pub struct UploadArgs {
-    /// Path to the configuration file.
+    /// Path to the configuration file (defaults to linship.toml).
     #[arg(short, long)]
     pub config: Option<PathBuf>,
 
-    /// Preview upload actions without connecting to remote hosts.
+    /// Override local file path to upload for all selected hosts.
+    #[arg(short, long)]
+    pub file: Option<PathBuf>,
+
+    /// Override remote destination directory for all selected hosts.
+    #[arg(long)]
+    pub remote_dir: Option<String>,
+
+    /// Preview upload routes and destinations without connecting to remote hosts.
     #[arg(long)]
     pub dry_run: bool,
 
-    /// Specific host names to upload to (defaults to all configured upload hosts).
+    /// Specific host names to upload to (defaults to all hosts defining `local_file`, or all with `remote_dir` when `--file` is set).
     pub hosts: Vec<String>,
 }
 
@@ -158,9 +170,7 @@ pub fn run(cli: Cli) -> Result<(), String> {
             }
             package_linux(&config).map(|_| ())
         }
-        Command::Upload(_) => {
-            Err("`linship upload` will be wired to the native SSH/SFTP engine".to_string())
-        }
+        Command::Upload(args) => run_upload(args),
         Command::Release(_) => {
             Err("`linship release` is being wired in an upcoming issue".to_string())
         }
@@ -168,10 +178,137 @@ pub fn run(cli: Cli) -> Result<(), String> {
     }
 }
 
+pub fn select_upload_hosts(
+    config: &LinshipConfig,
+    explicit_hosts: &[String],
+    has_file_override: bool,
+) -> Result<Vec<String>, String> {
+    if !explicit_hosts.is_empty() {
+        for host in explicit_hosts {
+            if !config.hosts.contains_key(host) {
+                return Err(format!("host `{host}` is not defined in config"));
+            }
+        }
+        return Ok(explicit_hosts.to_vec());
+    }
+
+    let selected = if has_file_override {
+        config.hosts_with_remote_dir()
+    } else {
+        config.hosts_with_local_file()
+    };
+
+    if selected.is_empty() {
+        if has_file_override {
+            Err("no hosts define `remote_dir`; specify target host names explicitly".to_string())
+        } else {
+            Err("no hosts define `local_file`; specify `--file` or add `local_file` in linship.toml".to_string())
+        }
+    } else {
+        Ok(selected)
+    }
+}
+
+pub fn render_upload_plan(plan: &UploadPlan) -> String {
+    format!(
+        "[dry-run] {}: {} -> {} (mode {:o}) via {}",
+        plan.host_name,
+        plan.local_file.display(),
+        plan.remote_path,
+        plan.file_mode,
+        plan.route_display()
+    )
+}
+
+pub fn build_upload_plans(
+    config: &LinshipConfig,
+    explicit_hosts: &[String],
+    override_file: Option<&Path>,
+    override_remote_dir: Option<&str>,
+) -> Result<Vec<UploadPlan>, String> {
+    let hosts = select_upload_hosts(config, explicit_hosts, override_file.is_some())?;
+    let mut plans = Vec::with_capacity(hosts.len());
+    for host in &hosts {
+        plans.push(plan_host_upload(
+            config,
+            host,
+            override_file,
+            override_remote_dir,
+        )?);
+    }
+    Ok(plans)
+}
+
+fn run_upload(args: UploadArgs) -> Result<(), String> {
+    let config_path = args
+        .config
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG_FILE));
+    let config = LinshipConfig::from_file(&config_path)?;
+    let plans = build_upload_plans(
+        &config,
+        &args.hosts,
+        args.file.as_deref(),
+        args.remote_dir.as_deref(),
+    )?;
+
+    if args.dry_run {
+        for plan in &plans {
+            println!("{}", render_upload_plan(plan));
+        }
+        return Ok(());
+    }
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| format!("failed to initialize async runtime: {error}"))?;
+    let options = SshConnectOptions::default();
+
+    runtime.block_on(async {
+        for plan in &plans {
+            let outcome = upload_host(
+                &config,
+                &plan.host_name,
+                Some(&plan.local_file),
+                Some(&plan.remote_dir),
+                &options,
+            )
+            .await?;
+            println!(
+                "Uploaded {}: {} -> {} ({} bytes)",
+                outcome.host_name,
+                outcome.local_file.display(),
+                outcome.remote_path,
+                outcome.bytes_written
+            );
+        }
+        Ok(())
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Cli, Command, normalize_args};
+    use std::fs;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
     use clap::Parser;
+
+    use super::{Cli, Command, build_upload_plans, normalize_args, render_upload_plan};
+    use crate::deploy::LinshipConfig;
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "linship-cli-test-{label}-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
 
     #[test]
     fn normalizes_cargo_subcommand_invocation() {
@@ -211,5 +348,45 @@ mod tests {
             }
             other => panic!("unexpected command: {other:?}"),
         }
+    }
+
+    #[test]
+    fn dry_run_upload_plan_redacts_secrets_and_shows_hop_route() {
+        let dir = temp_dir("upload-dry-run");
+        let artifact = dir.join("app.tar.gz");
+        fs::write(&artifact, b"tar-bytes").unwrap();
+
+        let config = LinshipConfig::parse_str(
+            r#"
+[hosts.jump]
+host = "10.0.0.1"
+user = "root"
+password = "jump-super-secret"
+
+[hosts.prod]
+host = "10.0.0.2"
+user = "deploy"
+port = 2222
+password = "prod-super-secret"
+remote_dir = "/srv/app"
+local_file = "app.tar.gz"
+proxy_jump = "jump"
+"#,
+            dir.clone(),
+        )
+        .unwrap();
+
+        let plans = build_upload_plans(&config, &[], None, None).unwrap();
+        assert_eq!(plans.len(), 1);
+        let rendered = render_upload_plan(&plans[0]);
+
+        assert!(rendered.contains("prod:"));
+        assert!(rendered.contains("/srv/app/app.tar.gz"));
+        assert!(rendered.contains("root@10.0.0.1"));
+        assert!(rendered.contains("deploy@10.0.0.2:2222"));
+        assert!(!rendered.contains("jump-super-secret"));
+        assert!(!rendered.contains("prod-super-secret"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
