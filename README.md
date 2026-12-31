@@ -79,6 +79,7 @@ linship release --upload
 | Command | Description |
 | :--- | :--- |
 | `linship init [--path <file>] [--force]` | Scaffold a commented `linship.toml`. |
+| `linship doctor [--config <file>] [--backend <backend>]` | Check local cross-compilation toolchain, Rust targets, and `linship.toml` health. |
 | `linship build [--target <triple>] [--backend zigbuild\|cross] [-p <pkg>] [--bin <name>] [--features <list>] [--strip]` | Cross-compile a Linux `musl` binary (supports workspace packages, features, and symbol stripping). |
 | `linship package [--target <triple>...] [--dist-dir <dir>] [-p <pkg>] [--bin <name>] [--include <path>]` | Stream binary and docs/config files or directories into `.tar.gz` + `.sha256` + `.json` (multi-arch supported). |
 | `linship upload [--config <file>] [--file <path>] [--remote-dir <dir>] [--dry-run] [hosts...]` | Upload files over native SSH/SFTP (with multi-hop jump host support). |

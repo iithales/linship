@@ -5,14 +5,17 @@ use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand};
 
+use crate::builder::BuildTooling;
 use crate::deploy::{
     DEFAULT_CONFIG_FILE, DEFAULT_UPLOAD_CONCURRENCY, LinshipConfig, SshConnectOptions, UploadPlan,
-    execute_upload_batch_with_progress, plan_host_upload, stderr_progress_callback,
-    validate_upload_plans,
+    default_known_hosts_path, execute_upload_batch_with_progress, plan_host_upload,
+    plan_host_upload_preview, stderr_progress_callback, validate_upload_plans,
 };
+use crate::metadata::read_project_metadata;
+use crate::process::run_output;
 use crate::{
-    BuildBackend, BuildConfig, LINUX_MUSL_TARGET, ReleaseConfig, build_linux, package_linux,
-    package_linux_targets, release_linux, release_linux_targets,
+    BuildBackend, BuildConfig, LINUX_MUSL_TARGET, RELEASE_PROFILE, ReleaseConfig, build_linux,
+    package_linux, package_linux_targets, release_linux, release_linux_targets,
 };
 
 pub const STARTER_LINSHIP_TOML: &str = r#"# linship configuration — cross-platform Linux musl build, package & SSH/SFTP deploy
@@ -104,6 +107,8 @@ pub enum Command {
     Release(ReleaseArgs),
     /// Initialize a starter linship.toml configuration file.
     Init(InitArgs),
+    /// Check local toolchain prerequisites, Rust targets, and linship.toml health.
+    Doctor(DoctorArgs),
 }
 
 #[derive(Debug, Args)]
@@ -324,6 +329,65 @@ pub struct InitArgs {
     pub force: bool,
 }
 
+#[derive(Debug, Args)]
+pub struct DoctorArgs {
+    /// Path to the Rust project root (defaults to current directory).
+    #[arg(long)]
+    pub project_dir: Option<PathBuf>,
+
+    /// Path to the configuration file (defaults to <project-dir>/linship.toml if present).
+    #[arg(short, long)]
+    pub config: Option<PathBuf>,
+
+    /// Cross-compilation backend to verify (`zigbuild` or `cross`).
+    #[arg(long)]
+    pub backend: Option<BuildBackend>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CheckStatus {
+    Ok,
+    Warn,
+    Fail,
+}
+
+#[derive(Clone, Debug)]
+pub struct DoctorCheck {
+    pub name: String,
+    pub status: CheckStatus,
+    pub detail: String,
+    pub hint: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct DoctorReport {
+    pub checks: Vec<DoctorCheck>,
+}
+
+impl DoctorReport {
+    pub fn has_failures(&self) -> bool {
+        self.checks
+            .iter()
+            .any(|check| check.status == CheckStatus::Fail)
+    }
+
+    pub fn render(&self) -> String {
+        let mut lines = Vec::with_capacity(self.checks.len() * 2);
+        for check in &self.checks {
+            let tag = match check.status {
+                CheckStatus::Ok => "OK",
+                CheckStatus::Warn => "WARN",
+                CheckStatus::Fail => "FAIL",
+            };
+            lines.push(format!("[{tag}] {}: {}", check.name, check.detail));
+            if let Some(hint) = &check.hint {
+                lines.push(format!("       hint: {hint}"));
+            }
+        }
+        lines.join("\n")
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ResolvedPackagePlan {
     pub release_config: ReleaseConfig,
@@ -361,6 +425,7 @@ pub fn run(cli: Cli) -> Result<(), String> {
         Command::Upload(args) => run_upload(args),
         Command::Release(args) => run_release(args),
         Command::Init(args) => run_init(args),
+        Command::Doctor(args) => run_doctor(args),
     }
 }
 
@@ -637,34 +702,113 @@ pub fn resolve_release_plan(args: &ReleaseArgs) -> Result<ResolvedReleasePlan, S
     })
 }
 
+pub fn render_release_dry_run_lines(
+    plan: &ResolvedReleasePlan,
+    args: &ReleaseArgs,
+) -> Result<Vec<String>, String> {
+    let mut lines = vec![format!(
+        "[dry-run] release project={} backend={} targets=[{}] dist_dir={}",
+        plan.release_config.project_root.display(),
+        plan.release_config.backend,
+        plan.targets.join(", "),
+        plan.release_config.dist_dir.display()
+    )];
+
+    if args.upload {
+        let cfg = plan.file_config.as_ref().ok_or_else(|| {
+            format!(
+                "`--upload` requires a configuration file ({DEFAULT_CONFIG_FILE}); run `linship init` to create one"
+            )
+        })?;
+        let hosts = select_upload_hosts(cfg, &args.hosts, true)?;
+        let metadata = read_project_metadata(&plan.release_config).ok();
+
+        let mut preview_plans = Vec::new();
+        for target in &plan.targets {
+            let (local_primary, local_checksum, mode) = if args.upload_binary {
+                let (target_dir, bin_name) = match &metadata {
+                    Some(meta) => (meta.target_directory.clone(), meta.binary_name.clone()),
+                    None => (
+                        plan.release_config.project_root.join("target"),
+                        plan.release_config
+                            .bin_name
+                            .clone()
+                            .unwrap_or_else(|| "<binary>".to_string()),
+                    ),
+                };
+                (
+                    target_dir.join(target).join(RELEASE_PROFILE).join(bin_name),
+                    None,
+                    0o755,
+                )
+            } else {
+                let release_name = match &metadata {
+                    Some(meta) => format!("{}-v{}-{target}", meta.package_name, meta.version),
+                    None => format!("<package>-v<version>-{target}"),
+                };
+                let archive = plan
+                    .release_config
+                    .dist_dir
+                    .join(format!("{release_name}.tar.gz"));
+                let checksum = args.upload_checksum.then(|| {
+                    plan.release_config
+                        .dist_dir
+                        .join(format!("{release_name}.tar.gz.sha256"))
+                });
+                (archive, checksum, 0o644)
+            };
+
+            for host in &hosts {
+                let host_cfg = cfg
+                    .hosts
+                    .get(host)
+                    .ok_or_else(|| format!("host `{host}` is not defined in config"))?;
+                if host_cfg.matches_target(target) {
+                    if let Some(checksum_path) = &local_checksum {
+                        let mut checksum_plan = plan_host_upload_preview(
+                            cfg,
+                            host,
+                            checksum_path.clone(),
+                            None,
+                            0o644,
+                        )?;
+                        checksum_plan.post_upload.clear();
+                        preview_plans.push(checksum_plan);
+                    }
+                    preview_plans.push(plan_host_upload_preview(
+                        cfg,
+                        host,
+                        local_primary.clone(),
+                        None,
+                        mode,
+                    )?);
+                }
+            }
+        }
+
+        if preview_plans.is_empty() {
+            return Err(format!(
+                "no selected hosts ({}) match the planned target(s) [{}]",
+                hosts.join(", "),
+                plan.targets.join(", ")
+            ));
+        }
+
+        validate_upload_plans(&preview_plans)?;
+        for upload_plan in &preview_plans {
+            lines.push(render_upload_plan(upload_plan));
+        }
+    }
+
+    Ok(lines)
+}
+
 fn run_release(args: ReleaseArgs) -> Result<(), String> {
     let plan = resolve_release_plan(&args)?;
 
     if args.dry_run {
-        println!(
-            "[dry-run] release project={} backend={} targets=[{}] dist_dir={}",
-            plan.release_config.project_root.display(),
-            plan.release_config.backend,
-            plan.targets.join(", "),
-            plan.release_config.dist_dir.display()
-        );
-        if args.upload {
-            let cfg = plan.file_config.as_ref().ok_or_else(|| {
-                format!(
-                    "`--upload` requires a configuration file ({DEFAULT_CONFIG_FILE}); run `linship init` to create one"
-                )
-            })?;
-            let hosts = select_upload_hosts(cfg, &args.hosts, true)?;
-            println!(
-                "[dry-run] upload {} for {} target(s) to hosts: [{}]",
-                if args.upload_binary {
-                    "binary"
-                } else {
-                    "archive"
-                },
-                plan.targets.len(),
-                hosts.join(", ")
-            );
+        for line in render_release_dry_run_lines(&plan, &args)? {
+            println!("{line}");
         }
         return Ok(());
     }
@@ -732,6 +876,233 @@ fn run_init(args: InitArgs) -> Result<(), String> {
     let written = init_config_file(&path, args.force)?;
     println!("Created starter configuration at {}", written.display());
     Ok(())
+}
+
+pub fn collect_doctor_report(args: &DoctorArgs) -> Result<DoctorReport, String> {
+    let project_root = resolve_project_root(args.project_dir.clone())?;
+    let mut checks = Vec::new();
+
+    let config_path = args
+        .config
+        .clone()
+        .unwrap_or_else(|| project_root.join(DEFAULT_CONFIG_FILE));
+    let file_config = if args.config.is_some() || config_path.is_file() {
+        match LinshipConfig::from_file(&config_path) {
+            Ok(cfg) => {
+                checks.push(DoctorCheck {
+                    name: "config".to_string(),
+                    status: CheckStatus::Ok,
+                    detail: format!(
+                        "{} (valid; {} host(s) configured)",
+                        config_path.display(),
+                        cfg.hosts.len()
+                    ),
+                    hint: None,
+                });
+                Some(cfg)
+            }
+            Err(error) => {
+                checks.push(DoctorCheck {
+                    name: "config".to_string(),
+                    status: CheckStatus::Fail,
+                    detail: format!("{}: {error}", config_path.display()),
+                    hint: Some(
+                        "Fix the configuration error or regenerate with `linship init`."
+                            .to_string(),
+                    ),
+                });
+                None
+            }
+        }
+    } else {
+        checks.push(DoctorCheck {
+            name: "config".to_string(),
+            status: CheckStatus::Warn,
+            detail: format!("{} not found", config_path.display()),
+            hint: Some("Run `linship init` to create a starter configuration.".to_string()),
+        });
+        None
+    };
+
+    let backend = args
+        .backend
+        .or_else(|| file_config.as_ref().and_then(|cfg| cfg.build.backend))
+        .unwrap_or_default();
+    let targets = file_config
+        .as_ref()
+        .filter(|cfg| !cfg.build.targets.is_empty())
+        .map(|cfg| cfg.build.targets.clone())
+        .unwrap_or_else(|| vec![LINUX_MUSL_TARGET.to_string()]);
+    let tooling = BuildTooling::from_env();
+
+    checks.push(probe_tool(
+        "cargo",
+        &tooling.cargo,
+        &["--version"],
+        true,
+        "Install Rust via https://rustup.rs or set LINSHIP_CARGO.",
+    ));
+
+    match backend {
+        BuildBackend::Zigbuild => {
+            checks.push(probe_tool(
+                "rustup",
+                &tooling.rustup,
+                &["--version"],
+                true,
+                "Install rustup via https://rustup.rs or set LINSHIP_RUSTUP.",
+            ));
+            checks.push(probe_tool(
+                "cargo-zigbuild",
+                &tooling.cargo_zigbuild,
+                &["--version"],
+                true,
+                "Install it with `cargo install --locked cargo-zigbuild` or set LINSHIP_CARGO_ZIGBUILD.",
+            ));
+            checks.push(probe_tool(
+                "zig",
+                &tooling.zig,
+                &["version"],
+                true,
+                "Install Zig (e.g. `winget install zig.zig`, `brew install zig`, or your Linux package manager) or set LINSHIP_ZIG.",
+            ));
+            checks.extend(probe_rustup_targets(&tooling.rustup, &targets));
+        }
+        BuildBackend::Cross => {
+            checks.push(probe_tool(
+                "cross",
+                &tooling.cross,
+                &["--version"],
+                true,
+                "Install it with `cargo install --locked cross` (requires Docker or Podman) or set LINSHIP_CROSS.",
+            ));
+        }
+    }
+
+    let kh_path = file_config
+        .as_ref()
+        .and_then(|cfg| cfg.ssh_connect_options(None).known_hosts_path)
+        .or_else(|| default_known_hosts_path().ok());
+    match kh_path {
+        Some(path) if path.is_file() => checks.push(DoctorCheck {
+            name: "known_hosts".to_string(),
+            status: CheckStatus::Ok,
+            detail: format!("{}", path.display()),
+            hint: None,
+        }),
+        Some(path) => checks.push(DoctorCheck {
+            name: "known_hosts".to_string(),
+            status: CheckStatus::Warn,
+            detail: format!("{} does not exist yet", path.display()),
+            hint: Some(
+                "Will be created automatically on first connection when `host_key_checking = \"accept-new\"`."
+                    .to_string(),
+            ),
+        }),
+        None => checks.push(DoctorCheck {
+            name: "known_hosts".to_string(),
+            status: CheckStatus::Warn,
+            detail: "unable to resolve default ~/.ssh/known_hosts path".to_string(),
+            hint: Some("Set HOME/USERPROFILE or configure `[deploy].known_hosts`.".to_string()),
+        }),
+    }
+
+    Ok(DoctorReport { checks })
+}
+
+fn probe_tool(name: &str, program: &str, args: &[&str], required: bool, hint: &str) -> DoctorCheck {
+    match run_output(program, args) {
+        Ok(output) if output.status_code == 0 => {
+            let version = output
+                .stdout
+                .lines()
+                .next()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .unwrap_or("available");
+            DoctorCheck {
+                name: name.to_string(),
+                status: CheckStatus::Ok,
+                detail: format!("{version} ({program})"),
+                hint: None,
+            }
+        }
+        Ok(output) => DoctorCheck {
+            name: name.to_string(),
+            status: if required {
+                CheckStatus::Fail
+            } else {
+                CheckStatus::Warn
+            },
+            detail: format!("`{program}` exited with status {}", output.status_code),
+            hint: Some(hint.to_string()),
+        },
+        Err(error) => DoctorCheck {
+            name: name.to_string(),
+            status: if required {
+                CheckStatus::Fail
+            } else {
+                CheckStatus::Warn
+            },
+            detail: error,
+            hint: Some(hint.to_string()),
+        },
+    }
+}
+
+fn probe_rustup_targets(rustup: &str, targets: &[String]) -> Vec<DoctorCheck> {
+    let installed: Vec<String> = match run_output(rustup, &["target", "list", "--installed"]) {
+        Ok(output) if output.status_code == 0 => output
+            .stdout
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(ToString::to_string)
+            .collect(),
+        _ => {
+            return vec![DoctorCheck {
+                name: "rustup-targets".to_string(),
+                status: CheckStatus::Warn,
+                detail: "unable to query installed rustup targets".to_string(),
+                hint: Some(format!(
+                    "Ensure `{rustup} target list --installed` works in this shell."
+                )),
+            }];
+        }
+    };
+
+    targets
+        .iter()
+        .map(|target| {
+            if installed.iter().any(|item| item == target) {
+                DoctorCheck {
+                    name: format!("target:{target}"),
+                    status: CheckStatus::Ok,
+                    detail: "installed".to_string(),
+                    hint: None,
+                }
+            } else {
+                DoctorCheck {
+                    name: format!("target:{target}"),
+                    status: CheckStatus::Warn,
+                    detail: "not installed yet".to_string(),
+                    hint: Some(format!(
+                        "Run `rustup target add {target}` (or let `linship build` install it automatically)."
+                    )),
+                }
+            }
+        })
+        .collect()
+}
+
+fn run_doctor(args: DoctorArgs) -> Result<(), String> {
+    let report = collect_doctor_report(&args)?;
+    println!("{}", report.render());
+    if report.has_failures() {
+        Err("linship doctor detected one or more failed checks".to_string())
+    } else {
+        Ok(())
+    }
 }
 
 pub fn select_upload_hosts(
@@ -1174,6 +1545,101 @@ post_upload = ["cd {remote_dir} && sha256sum -c {file_name}.sha256", "systemctl 
         assert!(rendered.contains("post_upload:"));
         assert!(rendered.contains("sha256sum -c app.tar.gz.sha256"));
         assert!(rendered.contains("systemctl restart app"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn release_dry_run_renders_full_hop_routes_and_post_upload_without_built_artifacts() {
+        use super::render_release_dry_run_lines;
+
+        let dir = temp_dir("release-dry-run-preview");
+        fs::write(
+            dir.join("linship.toml"),
+            r#"
+[build]
+targets = ["x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"]
+
+[hosts.bastion]
+host = "10.0.0.1"
+user = "root"
+password = "bastion-secret"
+
+[hosts.prod-x86]
+host = "10.0.0.10"
+user = "deploy"
+remote_dir = "/srv/app"
+target = "x86_64-unknown-linux-musl"
+proxy_jump = "bastion"
+post_upload = "systemctl restart app"
+
+[hosts.prod-arm]
+host = "10.0.0.11"
+user = "deploy"
+remote_dir = "/srv/app"
+target = "aarch64-unknown-linux-musl"
+"#,
+        )
+        .unwrap();
+
+        let cli = Cli::try_parse_from([
+            "linship",
+            "release",
+            "--project-dir",
+            dir.to_str().unwrap(),
+            "--upload",
+            "--upload-checksum",
+            "--dry-run",
+        ])
+        .unwrap();
+        let Command::Release(release_args) = cli.command else {
+            panic!("expected release command");
+        };
+        let plan = resolve_release_plan(&release_args).unwrap();
+        let lines = render_release_dry_run_lines(&plan, &release_args).unwrap();
+        let joined = lines.join("\n");
+
+        assert!(joined.contains("prod-x86:"));
+        assert!(joined.contains("prod-arm:"));
+        assert!(joined.contains("root@10.0.0.1"));
+        assert!(joined.contains("deploy@10.0.0.10"));
+        assert!(joined.contains(".tar.gz.sha256"));
+        assert!(joined.contains("post_upload: [systemctl restart app]"));
+        assert!(!joined.contains("bastion-secret"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn doctor_reports_invalid_config_as_failure() {
+        use super::{CheckStatus, collect_doctor_report};
+
+        let dir = temp_dir("doctor-bad-cfg");
+        let bad_cfg = dir.join("linship.toml");
+        fs::write(&bad_cfg, "unknown_key = 123\n").unwrap();
+
+        let cli = Cli::try_parse_from([
+            "linship",
+            "doctor",
+            "--project-dir",
+            dir.to_str().unwrap(),
+            "--config",
+            bad_cfg.to_str().unwrap(),
+        ])
+        .unwrap();
+        let Command::Doctor(doctor_args) = cli.command else {
+            panic!("expected doctor command");
+        };
+        let report = collect_doctor_report(&doctor_args).unwrap();
+        assert!(report.has_failures());
+        assert!(
+            report
+                .checks
+                .iter()
+                .any(|c| c.name == "config" && c.status == CheckStatus::Fail)
+        );
+        let rendered = report.render();
+        assert!(rendered.contains("[FAIL] config:"));
 
         let _ = fs::remove_dir_all(&dir);
     }

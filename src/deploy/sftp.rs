@@ -188,12 +188,46 @@ pub fn plan_host_upload(
     override_file: Option<&Path>,
     override_remote_dir: Option<&str>,
 ) -> Result<UploadPlan, String> {
+    let local_file = config.resolve_local_file(host_name, override_file)?;
+    let file_mode = infer_remote_mode(&local_file);
+    build_host_upload_plan(
+        config,
+        host_name,
+        local_file,
+        override_remote_dir,
+        file_mode,
+    )
+}
+
+/// Build an upload plan for dry-run previews without requiring `local_file` to exist on disk.
+pub fn plan_host_upload_preview(
+    config: &LinshipConfig,
+    host_name: &str,
+    local_file: PathBuf,
+    override_remote_dir: Option<&str>,
+    file_mode: u32,
+) -> Result<UploadPlan, String> {
+    build_host_upload_plan(
+        config,
+        host_name,
+        local_file,
+        override_remote_dir,
+        file_mode,
+    )
+}
+
+fn build_host_upload_plan(
+    config: &LinshipConfig,
+    host_name: &str,
+    local_file: PathBuf,
+    override_remote_dir: Option<&str>,
+    file_mode: u32,
+) -> Result<UploadPlan, String> {
     let host = config
         .hosts
         .get(host_name)
         .ok_or_else(|| format!("host `{host_name}` is not defined"))?;
     let hops = config.resolve_hop_chain(host_name)?;
-    let local_file = config.resolve_local_file(host_name, override_file)?;
     let raw_remote_dir = override_remote_dir
         .or(host.remote_dir.as_deref())
         .ok_or_else(|| {
@@ -210,7 +244,6 @@ pub fn plan_host_upload(
             )
         })?;
     let remote_path = normalize_remote_file_path(&remote_dir, file_name)?;
-    let file_mode = infer_remote_mode(&local_file);
     let post_upload = host
         .post_upload
         .as_ref()
