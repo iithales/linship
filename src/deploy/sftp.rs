@@ -1,4 +1,6 @@
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use russh_sftp::client::SftpSession;
 use russh_sftp::protocol::{FileAttributes, OpenFlags};
@@ -11,6 +13,7 @@ use crate::deploy::config::{
 use crate::deploy::ssh::{SshConnectOptions, SshConnection, connect_hops};
 
 const UPLOAD_CHUNK_BYTES: usize = 64 * 1024;
+static TEMP_UPLOAD_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Debug)]
 pub struct UploadPlan {
@@ -165,13 +168,48 @@ pub async fn upload_via_sftp_session(
         })?
         .len();
 
+    let temp_path = make_temp_remote_path(remote_dir, remote_path);
+    let upload_result = write_temp_remote_file(
+        sftp,
+        &mut source,
+        local_file,
+        &temp_path,
+        file_mode,
+        total_size,
+    )
+    .await;
+
+    let written_total = match upload_result {
+        Ok(written) => written,
+        Err(error) => {
+            let _ = sftp.remove_file(&temp_path).await;
+            return Err(error);
+        }
+    };
+
+    if let Err(error) = replace_remote_file(sftp, &temp_path, remote_path).await {
+        let _ = sftp.remove_file(&temp_path).await;
+        return Err(error);
+    }
+
+    Ok(written_total)
+}
+
+async fn write_temp_remote_file(
+    sftp: &SftpSession,
+    source: &mut File,
+    local_file: &Path,
+    temp_path: &str,
+    file_mode: u32,
+    total_size: u64,
+) -> Result<u64, String> {
     let mut remote_file = sftp
         .open_with_flags(
-            remote_path,
+            temp_path,
             OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE,
         )
         .await
-        .map_err(|error| format!("failed to open remote file `{remote_path}`: {error}"))?;
+        .map_err(|error| format!("failed to open temporary remote file `{temp_path}`: {error}"))?;
 
     let mut buf = vec![0_u8; UPLOAD_CHUNK_BYTES];
     let mut written_total: u64 = 0;
@@ -189,31 +227,95 @@ pub async fn upload_via_sftp_session(
         remote_file
             .write_all(&buf[..read])
             .await
-            .map_err(|error| format!("failed to write to `{remote_path}`: {error}"))?;
+            .map_err(|error| format!("failed to write to `{temp_path}`: {error}"))?;
         written_total += read as u64;
     }
 
     remote_file
         .flush()
         .await
-        .map_err(|error| format!("failed to flush remote file `{remote_path}`: {error}"))?;
+        .map_err(|error| format!("failed to flush remote file `{temp_path}`: {error}"))?;
     remote_file
         .shutdown()
         .await
-        .map_err(|error| format!("failed to close remote file `{remote_path}`: {error}"))?;
+        .map_err(|error| format!("failed to close remote file `{temp_path}`: {error}"))?;
 
     let attrs = FileAttributes {
         permissions: Some(file_mode),
         ..FileAttributes::empty()
     };
-    if let Err(error) = sftp.set_metadata(remote_path, attrs).await {
+    if let Err(error) = sftp.set_metadata(temp_path, attrs).await {
         eprintln!(
-            "linship: warning: uploaded `{remote_path}` ({written_total}/{total_size} bytes) but failed to set mode {:o}: {error}",
+            "linship: warning: uploaded `{temp_path}` ({written_total}/{total_size} bytes) but failed to set mode {:o}: {error}",
             file_mode
         );
     }
 
     Ok(written_total)
+}
+
+async fn replace_remote_file(
+    sftp: &SftpSession,
+    temp_path: &str,
+    remote_path: &str,
+) -> Result<(), String> {
+    match sftp.posix_rename(temp_path, remote_path).await {
+        Ok(true) => return Ok(()),
+        Ok(false) => {}
+        Err(error) => {
+            return Err(format!(
+                "failed to atomically rename `{temp_path}` to `{remote_path}`: {error}"
+            ));
+        }
+    }
+
+    if let Err(rename_err) = sftp.rename(temp_path, remote_path).await {
+        if sftp.try_exists(remote_path).await.unwrap_or(false) {
+            sftp.remove_file(remote_path).await.map_err(|remove_err| {
+                format!(
+                    "failed to replace existing remote file `{remote_path}` (rename error: {rename_err}; remove error: {remove_err})"
+                )
+            })?;
+            sftp.rename(temp_path, remote_path)
+                .await
+                .map_err(|retry_err| {
+                    format!(
+                        "failed to rename `{temp_path}` to `{remote_path}` after removing previous file: {retry_err}"
+                    )
+                })?;
+        } else {
+            return Err(format!(
+                "failed to rename `{temp_path}` to `{remote_path}`: {rename_err}"
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+fn make_temp_remote_path(remote_dir: &str, remote_path: &str) -> String {
+    let base_name = remote_path
+        .rsplit('/')
+        .next()
+        .filter(|name| !name.is_empty())
+        .unwrap_or("upload");
+    let seq = TEMP_UPLOAD_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let temp_name = format!(
+        ".{base_name}.linship.tmp.{}.{seq}.{nanos}",
+        std::process::id()
+    );
+    let dir = remote_dir.trim().trim_end_matches('/');
+    if dir.is_empty() && remote_dir.trim().starts_with('/') {
+        format!("/{temp_name}")
+    } else if dir.is_empty() || dir == "." {
+        temp_name
+    } else {
+        format!("{dir}/{temp_name}")
+    }
 }
 
 pub async fn ensure_remote_dir(sftp: &SftpSession, remote_dir: &str) -> Result<(), String> {
@@ -289,15 +391,17 @@ fn infer_remote_mode(local_file: &Path) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::{BTreeMap, BTreeSet, HashMap};
     use std::fs;
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use russh_sftp::client::SftpSession;
+    use russh_sftp::extensions;
     use russh_sftp::protocol::{
-        Attrs, FileAttributes, Handle, OpenFlags, SftpHandle, SftpString, Status, StatusCode,
+        Attrs, FileAttributes, Handle, OpenFlags, Packet, SftpHandle, SftpString, Status,
+        StatusCode, Version,
     };
     use russh_sftp::server;
 
@@ -310,10 +414,26 @@ mod tests {
         modes: BTreeMap<String, u32>,
         open_handles: BTreeMap<String, String>,
         next_handle: u64,
+        fail_write_after_bytes: Option<u64>,
+        support_posix_rename: bool,
+        posix_rename_calls: usize,
+        remove_calls: usize,
     }
 
     struct MockSftpHandler {
         state: Arc<Mutex<MockFsState>>,
+    }
+
+    fn decode_two_sftp_strings(data: &[u8]) -> Option<(String, String)> {
+        let len1 = u32::from_be_bytes(data.get(0..4)?.try_into().ok()?) as usize;
+        let s1_end = 4 + len1;
+        let s1 = std::str::from_utf8(data.get(4..s1_end)?).ok()?.to_string();
+        let len2 = u32::from_be_bytes(data.get(s1_end..s1_end + 4)?.try_into().ok()?) as usize;
+        let s2_start = s1_end + 4;
+        let s2 = std::str::from_utf8(data.get(s2_start..s2_start + len2)?)
+            .ok()?
+            .to_string();
+        Some((s1, s2))
     }
 
     impl server::Handler for MockSftpHandler {
@@ -321,6 +441,20 @@ mod tests {
 
         fn unimplemented(&self) -> Self::Error {
             StatusCode::OpUnsupported
+        }
+
+        async fn init(
+            &mut self,
+            _version: u32,
+            _extensions: HashMap<String, String>,
+        ) -> Result<Version, Self::Error> {
+            let mut version = Version::new();
+            if self.state.lock().unwrap().support_posix_rename {
+                version
+                    .extensions
+                    .insert(extensions::POSIX_RENAME.to_string(), "1".to_string());
+            }
+            Ok(version)
         }
 
         async fn stat(&mut self, id: u32, path: SftpString) -> Result<Attrs, Self::Error> {
@@ -382,6 +516,11 @@ mod tests {
         ) -> Result<Status, Self::Error> {
             let handle_key = String::from_utf8_lossy(handle.as_ref()).to_string();
             let mut state = self.state.lock().unwrap();
+            if let Some(limit) = state.fail_write_after_bytes
+                && offset + data.len() as u64 > limit
+            {
+                return Err(StatusCode::Failure);
+            }
             let path = state
                 .open_handles
                 .get(&handle_key)
@@ -411,6 +550,73 @@ mod tests {
                 error_message: "ok".to_string(),
                 language_tag: "en".to_string(),
             })
+        }
+
+        async fn remove(&mut self, id: u32, filename: SftpString) -> Result<Status, Self::Error> {
+            let mut state = self.state.lock().unwrap();
+            state.remove_calls += 1;
+            if state.files.remove(&filename).is_none() {
+                return Err(StatusCode::NoSuchFile);
+            }
+            state.modes.remove(&filename);
+            Ok(Status {
+                id,
+                status_code: StatusCode::Ok,
+                error_message: "ok".to_string(),
+                language_tag: "en".to_string(),
+            })
+        }
+
+        async fn rename(
+            &mut self,
+            id: u32,
+            oldpath: SftpString,
+            newpath: SftpString,
+        ) -> Result<Status, Self::Error> {
+            let mut state = self.state.lock().unwrap();
+            // Standard SFTP v3 rename fails if destination already exists
+            if state.files.contains_key(&newpath) {
+                return Err(StatusCode::Failure);
+            }
+            let content = state.files.remove(&oldpath).ok_or(StatusCode::NoSuchFile)?;
+            state.files.insert(newpath.clone(), content);
+            if let Some(mode) = state.modes.remove(&oldpath) {
+                state.modes.insert(newpath, mode);
+            }
+            Ok(Status {
+                id,
+                status_code: StatusCode::Ok,
+                error_message: "ok".to_string(),
+                language_tag: "en".to_string(),
+            })
+        }
+
+        async fn extended(
+            &mut self,
+            id: u32,
+            request: String,
+            data: Vec<u8>,
+        ) -> Result<Packet, Self::Error> {
+            if request == extensions::POSIX_RENAME {
+                let (oldpath, newpath) =
+                    decode_two_sftp_strings(&data).ok_or(StatusCode::BadMessage)?;
+                let mut state = self.state.lock().unwrap();
+                state.posix_rename_calls += 1;
+                let content = state.files.remove(&oldpath).ok_or(StatusCode::NoSuchFile)?;
+                state.files.insert(newpath.clone(), content);
+                if let Some(mode) = state.modes.remove(&oldpath) {
+                    state.modes.insert(newpath, mode);
+                } else {
+                    state.modes.remove(&newpath);
+                }
+                return Ok(Packet::Status(Status {
+                    id,
+                    status_code: StatusCode::Ok,
+                    error_message: "ok".to_string(),
+                    language_tag: "en".to_string(),
+                }));
+            }
+            Err(StatusCode::OpUnsupported)
         }
 
         async fn setstat(
@@ -494,6 +700,7 @@ mod tests {
             assert!(guard.dirs.contains("/srv"));
             assert!(guard.dirs.contains("/srv/app"));
             assert!(guard.dirs.contains("/srv/app/releases"));
+            assert_eq!(guard.files.len(), 1);
             assert_eq!(
                 guard.files.get("/srv/app/releases/app.tar.gz"),
                 Some(&payload)
@@ -511,8 +718,134 @@ mod tests {
         assert_eq!(root_written, payload.len() as u64);
         let guard = state.lock().unwrap();
         assert!(!guard.dirs.contains("/"));
+        assert_eq!(guard.files.len(), 2);
         assert_eq!(guard.files.get("/app.tar.gz"), Some(&payload));
         assert_eq!(guard.modes.get("/app.tar.gz"), Some(&0o755));
+
+        let _ = fs::remove_dir_all(local.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn replaces_existing_file_via_posix_rename_and_v3_fallback() {
+        let updated_payload = b"new-binary-payload".to_vec();
+        let local = temp_file("replace", "my-app", &updated_payload);
+
+        // 1. Server with posix-rename@openssh.com replaces atomically in one step
+        let posix_state = Arc::new(Mutex::new(MockFsState {
+            support_posix_rename: true,
+            ..MockFsState::default()
+        }));
+        {
+            let mut guard = posix_state.lock().unwrap();
+            guard.dirs.insert("/srv".to_string());
+            guard
+                .files
+                .insert("/srv/my-app".to_string(), b"old-binary".to_vec());
+            guard.modes.insert("/srv/my-app".to_string(), 0o644);
+        }
+
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        server::run(
+            server_io,
+            MockSftpHandler {
+                state: Arc::clone(&posix_state),
+            },
+        )
+        .await;
+        let sftp = SftpSession::new(client_io).await.unwrap();
+
+        upload_via_sftp_session(&sftp, &local, "/srv", "/srv/my-app", 0o755)
+            .await
+            .unwrap();
+        {
+            let guard = posix_state.lock().unwrap();
+            assert_eq!(guard.posix_rename_calls, 1);
+            assert_eq!(guard.remove_calls, 0);
+            assert_eq!(guard.files.len(), 1);
+            assert_eq!(guard.files.get("/srv/my-app"), Some(&updated_payload));
+            assert_eq!(guard.modes.get("/srv/my-app"), Some(&0o755));
+        }
+
+        // 2. Server without posix-rename falls back to remove + rename
+        let v3_state = Arc::new(Mutex::new(MockFsState::default()));
+        {
+            let mut guard = v3_state.lock().unwrap();
+            guard.dirs.insert("/srv".to_string());
+            guard
+                .files
+                .insert("/srv/my-app".to_string(), b"old-binary".to_vec());
+        }
+
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        server::run(
+            server_io,
+            MockSftpHandler {
+                state: Arc::clone(&v3_state),
+            },
+        )
+        .await;
+        let sftp = SftpSession::new(client_io).await.unwrap();
+
+        upload_via_sftp_session(&sftp, &local, "/srv", "/srv/my-app", 0o755)
+            .await
+            .unwrap();
+        {
+            let guard = v3_state.lock().unwrap();
+            assert_eq!(guard.posix_rename_calls, 0);
+            assert_eq!(guard.remove_calls, 1);
+            assert_eq!(guard.files.len(), 1);
+            assert_eq!(guard.files.get("/srv/my-app"), Some(&updated_payload));
+            assert_eq!(guard.modes.get("/srv/my-app"), Some(&0o755));
+        }
+
+        let _ = fs::remove_dir_all(local.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn cleans_up_temp_file_and_preserves_existing_file_on_write_error() {
+        let large_payload = vec![b'z'; 150_000];
+        let local = temp_file("fail-cleanup", "app.bin", &large_payload);
+
+        let state = Arc::new(Mutex::new(MockFsState {
+            fail_write_after_bytes: Some(32 * 1024),
+            ..MockFsState::default()
+        }));
+        {
+            let mut guard = state.lock().unwrap();
+            guard.dirs.insert("/srv".to_string());
+            guard
+                .files
+                .insert("/srv/app.bin".to_string(), b"original-live-binary".to_vec());
+            guard.modes.insert("/srv/app.bin".to_string(), 0o755);
+        }
+
+        let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+        server::run(
+            server_io,
+            MockSftpHandler {
+                state: Arc::clone(&state),
+            },
+        )
+        .await;
+        let sftp = SftpSession::new(client_io).await.unwrap();
+
+        let err = upload_via_sftp_session(&sftp, &local, "/srv", "/srv/app.bin", 0o755)
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("failed to write")
+                || err.contains("failed to flush")
+                || err.contains("failed to close"),
+            "unexpected upload error: {err}"
+        );
+
+        let guard = state.lock().unwrap();
+        // Temp file was cleaned up and the existing live binary remained intact
+        assert_eq!(guard.files.len(), 1);
+        assert_eq!(
+            guard.files.get("/srv/app.bin").map(Vec::as_slice),
+            Some(b"original-live-binary".as_slice())
+        );
 
         let _ = fs::remove_dir_all(local.parent().unwrap());
     }
