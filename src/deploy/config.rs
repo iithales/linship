@@ -36,6 +36,7 @@ impl fmt::Display for HostKeyPolicy {
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct BuildSection {
     #[serde(default)]
     pub targets: Vec<String>,
@@ -43,6 +44,7 @@ pub struct BuildSection {
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct PackageSection {
     pub dist_dir: Option<PathBuf>,
     pub bin_name: Option<String>,
@@ -73,6 +75,7 @@ impl PortValue {
 }
 
 #[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DeployHostConfig {
     pub host: String,
     pub user: Option<String>,
@@ -266,6 +269,7 @@ impl ResolvedHop {
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LinshipConfig {
     #[serde(default)]
     pub build: BuildSection,
@@ -403,22 +407,23 @@ impl LinshipConfig {
         host_name: &str,
         override_file: Option<&Path>,
     ) -> Result<PathBuf, String> {
-        let raw_path = if let Some(path) = override_file {
+        let resolved = if let Some(path) = override_file {
+            // CLI `--file` overrides are resolved relative to the caller's working directory.
             path.to_path_buf()
         } else {
             let host = self
                 .hosts
                 .get(host_name)
                 .ok_or_else(|| format!("host `{host_name}` is not defined"))?;
-            host.local_file
+            let raw_path = host
+                .local_file
                 .clone()
-                .ok_or_else(|| format!("host `{host_name}` requires `local_file` or `--file`"))?
-        };
-
-        let resolved = if raw_path.is_absolute() {
-            raw_path
-        } else {
-            self.base_dir.join(raw_path)
+                .ok_or_else(|| format!("host `{host_name}` requires `local_file` or `--file`"))?;
+            if raw_path.is_absolute() {
+                raw_path
+            } else {
+                self.base_dir.join(raw_path)
+            }
         };
 
         if resolved.is_file() {
@@ -718,5 +723,69 @@ targets = ["aarch64-unknown-linux-musl"]
         )
         .unwrap_err();
         assert!(conflict.contains("cannot define both `target` and `targets`"));
+    }
+
+    #[test]
+    fn resolves_cli_override_file_from_cwd_and_toml_local_file_from_base_dir() {
+        use std::fs;
+        use std::path::Path;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let cfg_dir = std::env::temp_dir().join(format!(
+            "linship-cfg-path-test-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&cfg_dir).unwrap();
+        let from_cfg = cfg_dir.join("from-config.tar.gz");
+        fs::write(&from_cfg, b"cfg-payload").unwrap();
+
+        let config = LinshipConfig::parse_str(
+            r#"
+[hosts.prod]
+host = "10.0.0.2"
+user = "deploy"
+remote_dir = "/srv/app"
+local_file = "from-config.tar.gz"
+"#,
+            cfg_dir.clone(),
+        )
+        .unwrap();
+
+        // TOML local_file resolves relative to config base_dir
+        let resolved_from_cfg = config.resolve_local_file("prod", None).unwrap();
+        assert_eq!(resolved_from_cfg, from_cfg);
+
+        // CLI override relative path resolves relative to CWD, not config base_dir
+        let resolved_override = config
+            .resolve_local_file("prod", Some(Path::new("Cargo.toml")))
+            .unwrap();
+        assert_eq!(resolved_override, PathBuf::from("Cargo.toml"));
+
+        let _ = fs::remove_dir_all(&cfg_dir);
+    }
+
+    #[test]
+    fn rejects_unknown_fields_across_all_config_sections() {
+        let cases = [
+            ("unknown_root = true", "unknown field"),
+            ("[build]\nunknown_build = 1", "unknown field"),
+            ("[package]\noutput_dir = \"dist\"", "unknown field"),
+            (
+                "[hosts.prod]\nhost = \"10.0.0.1\"\nremote_path = \"/srv/app\"",
+                "unknown field",
+            ),
+        ];
+
+        for (toml, expected) in cases {
+            let err = LinshipConfig::parse_str(toml, PathBuf::from(".")).unwrap_err();
+            assert!(
+                err.contains(expected),
+                "expected `{expected}` in error for:\n{toml}\ngot: {err}"
+            );
+        }
     }
 }
