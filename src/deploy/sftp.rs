@@ -127,6 +127,8 @@ pub async fn upload_plans_over_connection(
         return Ok(Vec::new());
     }
 
+    validate_upload_plans(plans)?;
+
     let channel = conn
         .session()
         .channel_open_session()
@@ -196,6 +198,24 @@ pub async fn upload_host_plans(
     outcome
 }
 
+/// Validate that no two plans target the same `(host_name, remote_path)`.
+pub fn validate_upload_plans(plans: &[UploadPlan]) -> Result<(), String> {
+    let mut destinations: BTreeMap<(&str, &str), &Path> = BTreeMap::new();
+    for plan in plans {
+        let key = (plan.host_name.as_str(), plan.remote_path.as_str());
+        if let Some(previous_local) = destinations.insert(key, plan.local_file.as_path()) {
+            return Err(format!(
+                "upload collision on host `{}` for remote path `{}`: both {} and {} resolve to the same destination (set per-host `target` in linship.toml or upload target-suffixed archives)",
+                plan.host_name,
+                plan.remote_path,
+                previous_local.display(),
+                plan.local_file.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Group upload plans by `host_name` while preserving first-seen host order and per-host plan order.
 pub fn group_plans_by_host(plans: &[UploadPlan]) -> Vec<Vec<UploadPlan>> {
     let mut host_order = Vec::new();
@@ -233,6 +253,8 @@ pub async fn execute_upload_batch(
     if plans.is_empty() {
         return Ok(Vec::new());
     }
+
+    validate_upload_plans(plans)?;
 
     let groups = group_plans_by_host(plans);
     let effective_concurrency = if batch_requires_interactive_prompt(plans, options) {
@@ -1300,6 +1322,49 @@ proxy_jump = "bastion"
             &[plan],
             &non_interactive_opts
         ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_duplicate_remote_destination_on_same_host() {
+        use super::{plan_host_upload, validate_upload_plans};
+        use crate::deploy::LinshipConfig;
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "linship-collision-test-{}-{nanos}",
+            std::process::id()
+        ));
+        let x86_dir = dir.join("x86");
+        let arm_dir = dir.join("arm");
+        fs::create_dir_all(&x86_dir).unwrap();
+        fs::create_dir_all(&arm_dir).unwrap();
+        let x86_bin = x86_dir.join("my-app");
+        let arm_bin = arm_dir.join("my-app");
+        fs::write(&x86_bin, b"x86").unwrap();
+        fs::write(&arm_bin, b"arm").unwrap();
+
+        let config = LinshipConfig::parse_str(
+            r#"
+[hosts.prod]
+host = "10.0.0.2"
+user = "deploy"
+remote_dir = "/srv/app"
+"#,
+            dir.clone(),
+        )
+        .unwrap();
+
+        let plan_a = plan_host_upload(&config, "prod", Some(&x86_bin), None).unwrap();
+        let plan_b = plan_host_upload(&config, "prod", Some(&arm_bin), None).unwrap();
+
+        let err = validate_upload_plans(&[plan_a, plan_b]).unwrap_err();
+        assert!(err.contains("upload collision on host `prod`"));
+        assert!(err.contains("/srv/app/my-app"));
 
         let _ = fs::remove_dir_all(&dir);
     }

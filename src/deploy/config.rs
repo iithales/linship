@@ -85,6 +85,9 @@ pub struct DeployHostConfig {
     pub prompt_password: bool,
     pub remote_dir: Option<String>,
     pub local_file: Option<PathBuf>,
+    pub target: Option<String>,
+    #[serde(default)]
+    pub targets: Vec<String>,
     pub proxy_jump: Option<String>,
     #[serde(default)]
     pub proxy_jumps: Vec<String>,
@@ -105,6 +108,8 @@ impl fmt::Debug for DeployHostConfig {
             .field("prompt_password", &self.prompt_password)
             .field("remote_dir", &self.remote_dir)
             .field("local_file", &self.local_file)
+            .field("target", &self.target)
+            .field("targets", &self.targets)
             .field("proxy_jump", &self.proxy_jump)
             .field("proxy_jumps", &self.proxy_jumps)
             .field("host_key_checking", &self.host_key_checking)
@@ -186,6 +191,16 @@ impl DeployHostConfig {
         }
 
         Ok(None)
+    }
+
+    pub fn matches_target(&self, target: &str) -> bool {
+        if let Some(expected) = &self.target {
+            return expected.trim() == target;
+        }
+        if !self.targets.is_empty() {
+            return self.targets.iter().any(|entry| entry.trim() == target);
+        }
+        true
     }
 
     pub fn auth_summary(&self) -> ResolvedAuth {
@@ -296,6 +311,24 @@ impl LinshipConfig {
             if host.proxy_jump.is_some() && !host.proxy_jumps.is_empty() {
                 return Err(format!(
                     "host `{name}` cannot define both `proxy_jump` and `proxy_jumps`"
+                ));
+            }
+
+            if host.target.is_some() && !host.targets.is_empty() {
+                return Err(format!(
+                    "host `{name}` cannot define both `target` and `targets`"
+                ));
+            }
+
+            if let Some(target) = &host.target
+                && target.trim().is_empty()
+            {
+                return Err(format!("host `{name}` cannot define an empty `target`"));
+            }
+
+            if host.targets.iter().any(|target| target.trim().is_empty()) {
+                return Err(format!(
+                    "host `{name}` cannot contain an empty entry in `targets`"
                 ));
             }
 
@@ -639,5 +672,51 @@ proxy_jump = "a"
             "/srv/app/app.tar.gz"
         );
         assert!(normalize_remote_dir("   ").is_err());
+    }
+
+    #[test]
+    fn validates_and_matches_per_host_targets() {
+        let config = LinshipConfig::parse_str(
+            r#"
+[hosts.any]
+host = "10.0.0.1"
+user = "deploy"
+
+[hosts.x86]
+host = "10.0.0.2"
+user = "deploy"
+target = "x86_64-unknown-linux-musl"
+
+[hosts.multi]
+host = "10.0.0.3"
+user = "deploy"
+targets = ["x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"]
+"#,
+            PathBuf::from("."),
+        )
+        .unwrap();
+
+        assert!(config.hosts["any"].matches_target("x86_64-unknown-linux-musl"));
+        assert!(config.hosts["any"].matches_target("aarch64-unknown-linux-musl"));
+
+        assert!(config.hosts["x86"].matches_target("x86_64-unknown-linux-musl"));
+        assert!(!config.hosts["x86"].matches_target("aarch64-unknown-linux-musl"));
+
+        assert!(config.hosts["multi"].matches_target("x86_64-unknown-linux-musl"));
+        assert!(config.hosts["multi"].matches_target("aarch64-unknown-linux-musl"));
+        assert!(!config.hosts["multi"].matches_target("armv7-unknown-linux-musleabihf"));
+
+        let conflict = LinshipConfig::parse_str(
+            r#"
+[hosts.bad]
+host = "10.0.0.4"
+user = "deploy"
+target = "x86_64-unknown-linux-musl"
+targets = ["aarch64-unknown-linux-musl"]
+"#,
+            PathBuf::from("."),
+        )
+        .unwrap_err();
+        assert!(conflict.contains("cannot define both `target` and `targets`"));
     }
 }

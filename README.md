@@ -129,6 +129,8 @@ port = 2222
 password_env = "PROD_SSH_PASSWORD" # reads secret from environment variable
 # prompt_password = true           # or prompt interactively without storing secrets
 remote_dir = "/srv/app"
+# Optional: restrict which target triple(s) this host receives in multi-target releases
+# target = "x86_64-unknown-linux-musl"
 # local_file = "dist/my-app-v0.1.0-x86_64-unknown-linux-musl.tar.gz"
 proxy_jump = "jump-bastion"
 # For multi-hop chains: proxy_jumps = ["jump-a", "jump-b"]

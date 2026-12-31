@@ -6,7 +6,7 @@ use clap::{Args, Parser, Subcommand};
 
 use crate::deploy::{
     DEFAULT_CONFIG_FILE, DEFAULT_UPLOAD_CONCURRENCY, LinshipConfig, SshConnectOptions, UploadPlan,
-    execute_upload_batch, plan_host_upload,
+    execute_upload_batch, plan_host_upload, validate_upload_plans,
 };
 use crate::{
     BuildBackend, BuildConfig, LINUX_MUSL_TARGET, ReleaseConfig, build_linux, package_linux,
@@ -48,6 +48,8 @@ port = 22
 password_env = "PROD_SSH_PASSWORD"
 # prompt_password = true
 remote_dir = "/srv/app"
+# Optional: restrict which target triple(s) this host receives during multi-target `linship release --upload`.
+# target = "x86_64-unknown-linux-musl"
 # Optional for `linship release --upload` (defaults to the produced archive/binary).
 # local_file = "dist/my-app-v0.1.0-x86_64-unknown-linux-musl.tar.gz"
 proxy_jump = "jump-bastion"
@@ -453,13 +455,16 @@ fn run_release(args: ReleaseArgs) -> Result<(), String> {
         return Ok(());
     }
 
-    let artifacts: Vec<PathBuf> = if plan.targets.len() == 1 {
+    let artifacts: Vec<(String, PathBuf)> = if plan.targets.len() == 1 {
         let output = release_linux(&plan.release_config)?;
-        vec![if args.upload_binary {
-            output.build.binary_path
-        } else {
-            output.package.archive_path
-        }]
+        vec![(
+            output.build.target,
+            if args.upload_binary {
+                output.build.binary_path
+            } else {
+                output.package.archive_path
+            },
+        )]
     } else {
         let multi = release_linux_targets(&plan.release_config, &plan.targets)?;
         println!(
@@ -470,11 +475,12 @@ fn run_release(args: ReleaseArgs) -> Result<(), String> {
             .releases
             .into_iter()
             .map(|release| {
-                if args.upload_binary {
+                let path = if args.upload_binary {
                     release.build.binary_path
                 } else {
                     release.package.archive_path
-                }
+                };
+                (release.build.target, path)
             })
             .collect()
     };
@@ -486,12 +492,7 @@ fn run_release(args: ReleaseArgs) -> Result<(), String> {
             )
         })?;
         let hosts = select_upload_hosts(cfg, &args.hosts, true)?;
-        let mut upload_plans = Vec::new();
-        for artifact in &artifacts {
-            for host in &hosts {
-                upload_plans.push(plan_host_upload(cfg, host, Some(artifact), None)?);
-            }
-        }
+        let upload_plans = build_release_upload_plans(cfg, &hosts, &artifacts)?;
         execute_upload_plans(cfg, &upload_plans, args.concurrency)?;
     }
 
@@ -549,6 +550,40 @@ pub fn render_upload_plan(plan: &UploadPlan) -> String {
     )
 }
 
+pub fn build_release_upload_plans(
+    config: &LinshipConfig,
+    hosts: &[String],
+    artifacts: &[(String, PathBuf)],
+) -> Result<Vec<UploadPlan>, String> {
+    let mut upload_plans = Vec::new();
+    for (target, artifact) in artifacts {
+        for host in hosts {
+            let host_cfg = config
+                .hosts
+                .get(host)
+                .ok_or_else(|| format!("host `{host}` is not defined in config"))?;
+            if host_cfg.matches_target(target) {
+                upload_plans.push(plan_host_upload(config, host, Some(artifact), None)?);
+            }
+        }
+    }
+
+    if upload_plans.is_empty() {
+        let target_list: Vec<&str> = artifacts
+            .iter()
+            .map(|(target, _)| target.as_str())
+            .collect();
+        return Err(format!(
+            "no selected hosts ({}) match the built target(s) [{}]",
+            hosts.join(", "),
+            target_list.join(", ")
+        ));
+    }
+
+    validate_upload_plans(&upload_plans)?;
+    Ok(upload_plans)
+}
+
 pub fn build_upload_plans(
     config: &LinshipConfig,
     explicit_hosts: &[String],
@@ -565,6 +600,7 @@ pub fn build_upload_plans(
             override_remote_dir,
         )?);
     }
+    validate_upload_plans(&plans)?;
     Ok(plans)
 }
 
@@ -625,8 +661,8 @@ mod tests {
     use clap::Parser;
 
     use super::{
-        Cli, Command, build_upload_plans, init_config_file, normalize_args, render_upload_plan,
-        resolve_release_plan, run,
+        Cli, Command, build_release_upload_plans, build_upload_plans, init_config_file,
+        normalize_args, render_upload_plan, resolve_release_plan, run,
     };
     use crate::BuildBackend;
     use crate::deploy::LinshipConfig;
@@ -797,6 +833,67 @@ proxy_jump = "jump"
         assert!(rendered.contains("deploy@10.0.0.2:2222"));
         assert!(!rendered.contains("jump-super-secret"));
         assert!(!rendered.contains("prod-super-secret"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn release_upload_plans_filter_hosts_by_target_and_block_binary_collisions() {
+        let dir = temp_dir("release-target-filter");
+        let x86_dir = dir.join("x86");
+        let arm_dir = dir.join("arm");
+        fs::create_dir_all(&x86_dir).unwrap();
+        fs::create_dir_all(&arm_dir).unwrap();
+        let x86_bin = x86_dir.join("my-app");
+        let arm_bin = arm_dir.join("my-app");
+        fs::write(&x86_bin, b"x86-bin").unwrap();
+        fs::write(&arm_bin, b"arm-bin").unwrap();
+
+        let filtered_cfg = LinshipConfig::parse_str(
+            r#"
+[hosts.prod-x86]
+host = "10.0.0.1"
+user = "deploy"
+remote_dir = "/srv/app"
+target = "x86_64-unknown-linux-musl"
+
+[hosts.prod-arm]
+host = "10.0.0.2"
+user = "deploy"
+remote_dir = "/srv/app"
+target = "aarch64-unknown-linux-musl"
+"#,
+            dir.clone(),
+        )
+        .unwrap();
+
+        let artifacts = vec![
+            ("x86_64-unknown-linux-musl".to_string(), x86_bin.clone()),
+            ("aarch64-unknown-linux-musl".to_string(), arm_bin.clone()),
+        ];
+        let hosts = vec!["prod-x86".to_string(), "prod-arm".to_string()];
+
+        let plans = build_release_upload_plans(&filtered_cfg, &hosts, &artifacts).unwrap();
+        assert_eq!(plans.len(), 2);
+        assert_eq!(plans[0].host_name, "prod-x86");
+        assert_eq!(plans[0].local_file, x86_bin);
+        assert_eq!(plans[1].host_name, "prod-arm");
+        assert_eq!(plans[1].local_file, arm_bin);
+
+        // Without per-host target filters, uploading identically named binaries collides
+        let unfiltered_cfg = LinshipConfig::parse_str(
+            r#"
+[hosts.prod]
+host = "10.0.0.1"
+user = "deploy"
+remote_dir = "/srv/app"
+"#,
+            dir.clone(),
+        )
+        .unwrap();
+        let err = build_release_upload_plans(&unfiltered_cfg, &["prod".to_string()], &artifacts)
+            .unwrap_err();
+        assert!(err.contains("upload collision on host `prod`"));
 
         let _ = fs::remove_dir_all(&dir);
     }
