@@ -64,6 +64,10 @@ pub struct PackageArgs {
     /// Explicit binary name when the package defines multiple binaries.
     #[arg(long)]
     pub bin: Option<String>,
+
+    /// Additional files to include in the release archive (repeatable).
+    #[arg(long = "include")]
+    pub include_files: Vec<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -148,6 +152,9 @@ pub fn run(cli: Cli) -> Result<(), String> {
             }
             if let Some(bin) = args.bin {
                 config = config.with_bin_name(bin);
+            }
+            for include in args.include_files {
+                config = config.with_include_file(include);
             }
             package_linux(&config).map(|_| ())
         }
