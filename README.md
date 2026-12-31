@@ -80,7 +80,7 @@ linship release --upload
 | :--- | :--- |
 | `linship init [--path <file>] [--force]` | Scaffold a commented `linship.toml`. |
 | `linship build [--target <triple>] [--backend zigbuild\|cross] [-p <pkg>] [--bin <name>] [--features <list>] [--strip]` | Cross-compile a Linux `musl` binary (supports workspace packages, features, and symbol stripping). |
-| `linship package [--target <triple>] [--dist-dir <dir>] [-p <pkg>] [--bin <name>] [--include <path>]` | Stream binary and docs/config files into `.tar.gz` + `.sha256` + `.json`. |
+| `linship package [--target <triple>...] [--dist-dir <dir>] [-p <pkg>] [--bin <name>] [--include <path>]` | Stream binary and docs/config files or directories into `.tar.gz` + `.sha256` + `.json` (multi-arch supported). |
 | `linship upload [--config <file>] [--file <path>] [--remote-dir <dir>] [--dry-run] [hosts...]` | Upload files over native SSH/SFTP (with multi-hop jump host support). |
 | `linship release [--target <triple>...] [--backend ...] [--upload] [--upload-binary] [--host <name>...] [--dry-run]` | End-to-end build, package (multi-arch supported), and optional upload. |
 

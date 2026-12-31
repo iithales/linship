@@ -11,7 +11,7 @@ use crate::deploy::{
 };
 use crate::{
     BuildBackend, BuildConfig, LINUX_MUSL_TARGET, ReleaseConfig, build_linux, package_linux,
-    release_linux, release_linux_targets,
+    package_linux_targets, release_linux, release_linux_targets,
 };
 
 pub const STARTER_LINSHIP_TOML: &str = r#"# linship configuration — cross-platform Linux musl build, package & SSH/SFTP deploy
@@ -159,9 +159,9 @@ pub struct PackageArgs {
     #[arg(short, long)]
     pub config: Option<PathBuf>,
 
-    /// Target triple to package.
-    #[arg(long)]
-    pub target: Option<String>,
+    /// Target triple(s) to package (repeatable; defaults to linship.toml `[build].targets`).
+    #[arg(long = "target")]
+    pub targets: Vec<String>,
 
     /// Output directory for packaged artifacts.
     #[arg(long)]
@@ -175,7 +175,7 @@ pub struct PackageArgs {
     #[arg(long)]
     pub bin: Option<String>,
 
-    /// Additional files to include in the release archive (repeatable).
+    /// Additional files or directories to include in the release archive (repeatable).
     #[arg(long = "include")]
     pub include_files: Vec<PathBuf>,
 }
@@ -260,7 +260,7 @@ pub struct ReleaseArgs {
     #[arg(long)]
     pub strip: bool,
 
-    /// Additional files to include in the release archive (repeatable).
+    /// Additional files or directories to include in the release archive (repeatable).
     #[arg(long = "include")]
     pub include_files: Vec<PathBuf>,
 
@@ -306,6 +306,12 @@ pub struct InitArgs {
     /// Overwrite an existing configuration file.
     #[arg(long)]
     pub force: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct ResolvedPackagePlan {
+    pub release_config: ReleaseConfig,
+    pub targets: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -460,20 +466,21 @@ pub fn resolve_build_config(args: &BuildArgs) -> Result<BuildConfig, String> {
     Ok(config)
 }
 
-fn run_package(args: PackageArgs) -> Result<(), String> {
-    let project_root = resolve_project_root(args.project_dir)?;
+pub fn resolve_package_plan(args: &PackageArgs) -> Result<ResolvedPackagePlan, String> {
+    let project_root = resolve_project_root(args.project_dir.clone())?;
     let file_config = load_optional_config(&project_root, args.config.as_deref())?;
 
-    let target = args
-        .target
-        .or_else(|| {
-            file_config
-                .as_ref()
-                .and_then(|cfg| cfg.build.targets.first().cloned())
-        })
-        .unwrap_or_else(|| LINUX_MUSL_TARGET.to_string());
+    let targets = if !args.targets.is_empty() {
+        args.targets.clone()
+    } else if let Some(cfg) = &file_config
+        && !cfg.build.targets.is_empty()
+    {
+        cfg.build.targets.clone()
+    } else {
+        vec![LINUX_MUSL_TARGET.to_string()]
+    };
 
-    let mut config = ReleaseConfig::new(&project_root).with_target(target);
+    let mut config = ReleaseConfig::new(&project_root).with_target(&targets[0]);
     if let Some(cfg) = &file_config {
         if let Some(package) = &cfg.build.package {
             config = config.with_package(package);
@@ -494,20 +501,37 @@ fn run_package(args: PackageArgs) -> Result<(), String> {
         }
     }
 
-    if let Some(dist_dir) = args.dist_dir {
+    if let Some(dist_dir) = &args.dist_dir {
         config = config.with_dist_dir(dist_dir);
     }
-    if let Some(package) = args.package {
+    if let Some(package) = &args.package {
         config = config.with_package(package);
     }
-    if let Some(bin) = args.bin {
+    if let Some(bin) = &args.bin {
         config = config.with_bin_name(bin);
     }
-    for include in args.include_files {
+    for include in &args.include_files {
         config = config.with_include_file(include);
     }
 
-    package_linux(&config).map(|_| ())
+    Ok(ResolvedPackagePlan {
+        release_config: config,
+        targets,
+    })
+}
+
+fn run_package(args: PackageArgs) -> Result<(), String> {
+    let plan = resolve_package_plan(&args)?;
+    if plan.targets.len() == 1 {
+        package_linux(&plan.release_config).map(|_| ())
+    } else {
+        let multi = package_linux_targets(&plan.release_config, &plan.targets)?;
+        println!(
+            "Unified manifest written to {}",
+            multi.manifest_path.display()
+        );
+        Ok(())
+    }
 }
 
 pub fn resolve_release_plan(args: &ReleaseArgs) -> Result<ResolvedReleasePlan, String> {
@@ -883,7 +907,7 @@ mod tests {
     use super::{
         Cli, Command, build_release_upload_plans, build_upload_plans, init_config_file,
         normalize_args, render_upload_plan, resolve_build_config, resolve_cli_ssh_options,
-        resolve_release_plan, run,
+        resolve_package_plan, resolve_release_plan, run,
     };
     use crate::BuildBackend;
     use crate::deploy::LinshipConfig;
@@ -1220,5 +1244,47 @@ user = "deploy"
         );
 
         assert!(resolve_cli_ssh_options(&config, Some("prod"), None, Some(0)).is_err());
+    }
+
+    #[test]
+    fn package_plan_supports_multiple_targets_from_config_and_cli() {
+        let dir = temp_dir("pkg-multi-target");
+        fs::write(
+            dir.join("linship.toml"),
+            r#"
+[build]
+targets = ["x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"]
+"#,
+        )
+        .unwrap();
+
+        let cli_from_cfg =
+            Cli::try_parse_from(["linship", "package", "--project-dir", dir.to_str().unwrap()])
+                .unwrap();
+        let Command::Package(pkg_args) = cli_from_cfg.command else {
+            panic!("expected package command");
+        };
+        let plan = resolve_package_plan(&pkg_args).unwrap();
+        assert_eq!(
+            plan.targets,
+            vec!["x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"]
+        );
+
+        let cli_override = Cli::try_parse_from([
+            "linship",
+            "package",
+            "--project-dir",
+            dir.to_str().unwrap(),
+            "--target",
+            "aarch64-unknown-linux-musl",
+        ])
+        .unwrap();
+        let Command::Package(pkg_args2) = cli_override.command else {
+            panic!("expected package command");
+        };
+        let plan2 = resolve_package_plan(&pkg_args2).unwrap();
+        assert_eq!(plan2.targets, vec!["aarch64-unknown-linux-musl"]);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

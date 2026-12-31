@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use flate2::Compression;
 use flate2::write::GzEncoder;
@@ -12,6 +13,8 @@ use tar::{Builder, Header};
 use crate::artifact::{BuildOutput, ensure_binary_exists, resolve_build_output};
 use crate::metadata::{ProjectMetadata, read_project_metadata};
 use crate::{RELEASE_PROFILE, ReleaseConfig};
+
+static TEMP_ARCHIVE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Debug)]
 pub struct PackageOutput {
@@ -103,15 +106,34 @@ fn collect_archive_entries(
             ));
         }
 
+        let mode = infer_archive_mode(&source_path);
         entries.push(ArchiveEntry {
             source_path,
             archive_path: archive_path(release_name, &rel_path),
             manifest_path: rel_path,
-            mode: 0o644,
+            mode,
         });
     }
 
     Ok(entries)
+}
+
+fn infer_archive_mode(path: &Path) -> u32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = fs::metadata(path)
+            && meta.permissions().mode() & 0o111 != 0
+        {
+            return 0o755;
+        }
+    }
+
+    let is_shell_script = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("sh"));
+    if is_shell_script { 0o755 } else { 0o644 }
 }
 
 fn include_files(config: &ReleaseConfig) -> Result<Vec<(PathBuf, String)>, String> {
@@ -146,10 +168,67 @@ fn include_files(config: &ReleaseConfig) -> Result<Vec<(PathBuf, String)>, Strin
             let rel = normalize_archive_rel_path(configured)?;
             (config.project_root.join(configured), rel)
         };
-        files.push((source_path, rel_path));
+
+        if source_path.is_dir() {
+            collect_directory_files(&source_path, &rel_path, &mut files)?;
+        } else if source_path.is_file() {
+            files.push((source_path, rel_path));
+        } else if !source_path.exists() {
+            return Err(format!(
+                "include path {} does not exist",
+                source_path.display()
+            ));
+        } else {
+            return Err(format!(
+                "include path {} is neither a file nor a directory",
+                source_path.display()
+            ));
+        }
     }
 
     Ok(files)
+}
+
+fn collect_directory_files(
+    dir: &Path,
+    rel_prefix: &str,
+    out: &mut Vec<(PathBuf, String)>,
+) -> Result<(), String> {
+    let mut children: Vec<(String, PathBuf)> = Vec::new();
+    let entries = fs::read_dir(dir).map_err(|error| {
+        format!(
+            "failed to read include directory {}: {error}",
+            dir.display()
+        )
+    })?;
+
+    for entry in entries {
+        let entry = entry.map_err(|error| {
+            format!(
+                "failed to read entry in include directory {}: {error}",
+                dir.display()
+            )
+        })?;
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| format!("include path is not valid UTF-8 in {}", dir.display()))?;
+        children.push((name, entry.path()));
+    }
+
+    children.sort_by(|left, right| left.0.cmp(&right.0));
+
+    for (name, path) in children {
+        let child_rel = format!("{rel_prefix}/{name}");
+        let normalized = normalize_archive_rel_path(Path::new(&child_rel))?;
+        if path.is_dir() {
+            collect_directory_files(&path, &normalized, out)?;
+        } else if path.is_file() {
+            out.push((path, normalized));
+        }
+    }
+
+    Ok(())
 }
 
 fn normalize_archive_rel_path(path: &Path) -> Result<String, String> {
@@ -214,10 +293,50 @@ impl<W: Write> Write for HashingWriter<W> {
 }
 
 fn write_tar_gz_with_sha256(archive_path: &Path, files: &[ArchiveEntry]) -> Result<String, String> {
-    let archive = File::create(archive_path).map_err(|error| {
+    let temp_path = make_temp_archive_path(archive_path)?;
+    let write_result = stream_tar_gz_with_sha256(&temp_path, files);
+
+    let sha256 = match write_result {
+        Ok(hash) => hash,
+        Err(error) => {
+            let _ = fs::remove_file(&temp_path);
+            return Err(error);
+        }
+    };
+
+    if let Err(rename_err) = fs::rename(&temp_path, archive_path) {
+        if archive_path.exists() {
+            if let Err(remove_err) = fs::remove_file(archive_path) {
+                let _ = fs::remove_file(&temp_path);
+                return Err(format!(
+                    "failed to replace archive {} (rename error: {rename_err}; remove error: {remove_err})",
+                    archive_path.display()
+                ));
+            }
+            if let Err(retry_err) = fs::rename(&temp_path, archive_path) {
+                let _ = fs::remove_file(&temp_path);
+                return Err(format!(
+                    "failed to rename archive {} into place: {retry_err}",
+                    archive_path.display()
+                ));
+            }
+        } else {
+            let _ = fs::remove_file(&temp_path);
+            return Err(format!(
+                "failed to finalize archive {}: {rename_err}",
+                archive_path.display()
+            ));
+        }
+    }
+
+    Ok(sha256)
+}
+
+fn stream_tar_gz_with_sha256(target_path: &Path, files: &[ArchiveEntry]) -> Result<String, String> {
+    let archive = File::create(target_path).map_err(|error| {
         format!(
             "failed to create archive {}: {error}",
-            archive_path.display()
+            target_path.display()
         )
     })?;
     let hashing = HashingWriter::new(archive);
@@ -234,12 +353,16 @@ fn write_tar_gz_with_sha256(archive_path: &Path, files: &[ArchiveEntry]) -> Resu
     let hashing = encoder
         .finish()
         .map_err(|error| format!("failed to finish gzip archive: {error}"))?;
-    hashing.finish().map_err(|error| {
-        format!(
-            "failed to flush archive {}: {error}",
-            archive_path.display()
-        )
-    })
+    hashing
+        .finish()
+        .map_err(|error| format!("failed to flush archive {}: {error}", target_path.display()))
+}
+
+fn make_temp_archive_path(archive_path: &Path) -> Result<PathBuf, String> {
+    let name = file_name(archive_path)?;
+    let seq = TEMP_ARCHIVE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let temp_name = format!(".{name}.linship.tmp.{}.{seq}", std::process::id());
+    Ok(archive_path.with_file_name(temp_name))
 }
 
 fn append_file<W: Write>(tar: &mut Builder<W>, file: &ArchiveEntry) -> Result<(), String> {
@@ -526,6 +649,91 @@ mod tests {
         assert_eq!(targets.len(), 2);
         assert_eq!(targets[0]["target"], LINUX_MUSL_X86_64_TARGET);
         assert_eq!(targets[1]["target"], LINUX_MUSL_AARCH64_TARGET);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn includes_directories_recursively_and_preserves_script_permissions() {
+        let root = unique_temp_dir("dir-include");
+        let dist_dir = root.join("dist");
+        fs::create_dir_all(root.join("deploy/scripts")).expect("create scripts dir");
+        fs::write(root.join("deploy/app.toml"), "mode = 'prod'\n").expect("write toml");
+        let script_path = root.join("deploy/scripts/start.sh");
+        fs::write(&script_path, "#!/bin/sh\necho hi\n").expect("write script");
+
+        let metadata = ProjectMetadata {
+            package_name: "demo-app".to_string(),
+            version: "1.2.3".to_string(),
+            binary_name: "demo-app".to_string(),
+            target_directory: root.join("target"),
+        };
+        let bin_dir = metadata
+            .target_directory
+            .join(LINUX_MUSL_X86_64_TARGET)
+            .join(RELEASE_PROFILE);
+        fs::create_dir_all(&bin_dir).expect("create bin dir");
+        let bin_path = bin_dir.join("demo-app");
+        fs::write(&bin_path, b"elf-bytes").expect("write binary");
+
+        let config = ReleaseConfig::new(&root)
+            .with_target(LINUX_MUSL_X86_64_TARGET)
+            .with_dist_dir(&dist_dir)
+            .with_include_file("deploy");
+        let build = BuildOutput {
+            target: LINUX_MUSL_X86_64_TARGET.to_string(),
+            profile: RELEASE_PROFILE.to_string(),
+            binary_name: "demo-app".to_string(),
+            binary_path: bin_path,
+        };
+
+        let package = create_linux_package(&config, &metadata, &build).expect("package");
+        let file = File::open(&package.archive_path).expect("open archive");
+        let mut archive = Archive::new(GzDecoder::new(file));
+        let mut modes = BTreeMap::new();
+        for entry in archive.entries().expect("entries") {
+            let entry = entry.expect("entry");
+            let path = entry.path().expect("path").to_string_lossy().to_string();
+            let mode = entry.header().mode().expect("mode");
+            modes.insert(path, mode);
+        }
+
+        assert_eq!(
+            modes.get("demo-app-v1.2.3-x86_64-unknown-linux-musl/deploy/app.toml"),
+            Some(&0o644)
+        );
+        assert_eq!(
+            modes.get("demo-app-v1.2.3-x86_64-unknown-linux-musl/deploy/scripts/start.sh"),
+            Some(&0o755)
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cleans_up_temp_archive_on_write_error() {
+        let root = unique_temp_dir("atomic-fail");
+        let dist_dir = root.join("dist");
+        fs::create_dir_all(&dist_dir).expect("create dist dir");
+        let archive_path = dist_dir.join("broken.tar.gz");
+
+        let missing_entry = ArchiveEntry {
+            source_path: root.join("does-not-exist.bin"),
+            archive_path: "broken/does-not-exist.bin".to_string(),
+            manifest_path: "does-not-exist.bin".to_string(),
+            mode: 0o755,
+        };
+
+        assert!(write_tar_gz_with_sha256(&archive_path, &[missing_entry]).is_err());
+        assert!(!archive_path.exists());
+        let leftovers: Vec<_> = fs::read_dir(&dist_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "unexpected leftover files: {leftovers:?}"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }
