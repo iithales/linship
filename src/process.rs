@@ -2,12 +2,22 @@ use std::env;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
-pub(crate) fn run_required(command: &str, args: &[&str]) -> Result<(), String> {
-    let status = run_status(command, args)?;
-    if status == 0 {
+pub(crate) fn run_required(command: &str, args: &[&str], hint: &str) -> Result<(), String> {
+    let status = Command::new(command)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|error| format!("failed to run `{command}`: {error}. {hint}"))?;
+
+    if status.success() {
         Ok(())
     } else {
-        Err(format!("{command} failed with status {status}"))
+        Err(format!(
+            "`{command}` exited with status {}. {hint}",
+            status.code().unwrap_or(1)
+        ))
     }
 }
 
@@ -36,10 +46,28 @@ pub(crate) fn run_output(command: &str, args: &[&str]) -> Result<CommandOutput, 
 }
 
 pub(crate) fn default_cargo_tool(name: &str) -> String {
-    if let Some(home) = env::var_os("HOME") {
-        let candidate = PathBuf::from(home).join(".cargo").join("bin").join(name);
+    let file_name = if cfg!(windows) && !name.ends_with(".exe") {
+        format!("{name}.exe")
+    } else {
+        name.to_string()
+    };
+
+    if let Some(cargo_home) = env::var_os("CARGO_HOME") {
+        let candidate = PathBuf::from(cargo_home).join("bin").join(&file_name);
         if candidate.is_file() {
             return candidate.to_string_lossy().to_string();
+        }
+    }
+
+    for home_var in ["HOME", "USERPROFILE"] {
+        if let Some(home) = env::var_os(home_var) {
+            let candidate = PathBuf::from(home)
+                .join(".cargo")
+                .join("bin")
+                .join(&file_name);
+            if candidate.is_file() {
+                return candidate.to_string_lossy().to_string();
+            }
         }
     }
 

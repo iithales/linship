@@ -15,7 +15,7 @@ pub(crate) struct ProjectMetadata {
 }
 
 pub(crate) fn read_project_metadata(config: &ReleaseConfig) -> Result<ProjectMetadata, String> {
-    let cargo = std::env::var("XBUILD_CARGO").unwrap_or_else(|_| default_cargo_tool("cargo"));
+    let cargo = std::env::var("LINSHIP_CARGO").unwrap_or_else(|_| default_cargo_tool("cargo"));
     let output = Command::new(&cargo)
         .current_dir(&config.project_root)
         .args(["metadata", "--no-deps", "--format-version", "1"])

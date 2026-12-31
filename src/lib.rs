@@ -4,7 +4,6 @@ pub mod cli;
 mod config;
 mod metadata;
 mod package;
-mod platforms;
 mod process;
 mod release;
 mod remote;
@@ -12,8 +11,9 @@ mod remote;
 pub use artifact::BuildOutput;
 pub use builder::{build_linux, build_linux_with_status};
 pub use config::{
-    BuildConfig, LINUX_MUSL_AARCH64_TARGET, LINUX_MUSL_TARGET, LINUX_MUSL_X86_64_TARGET,
-    RELEASE_PROFILE, ReleaseConfig, SUPPORTED_LINUX_MUSL_TARGETS, default_linux_musl_targets,
+    BuildBackend, BuildConfig, LINUX_MUSL_AARCH64_TARGET, LINUX_MUSL_TARGET,
+    LINUX_MUSL_X86_64_TARGET, RELEASE_PROFILE, ReleaseConfig, SUPPORTED_LINUX_MUSL_TARGETS,
+    default_linux_musl_targets,
 };
 pub use package::{PackageOutput, package_linux};
 pub use release::{

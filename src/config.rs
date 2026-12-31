@@ -1,5 +1,9 @@
 use std::env;
+use std::fmt;
 use std::path::PathBuf;
+use std::str::FromStr;
+
+use serde::{Deserialize, Serialize};
 
 pub const LINUX_MUSL_TARGET: &str = "x86_64-unknown-linux-musl";
 pub const LINUX_MUSL_X86_64_TARGET: &str = "x86_64-unknown-linux-musl";
@@ -15,10 +19,48 @@ pub fn default_linux_musl_targets() -> Vec<String> {
         .collect()
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BuildBackend {
+    #[default]
+    Zigbuild,
+    Cross,
+}
+
+impl BuildBackend {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Zigbuild => "zigbuild",
+            Self::Cross => "cross",
+        }
+    }
+}
+
+impl fmt::Display for BuildBackend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for BuildBackend {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "zigbuild" => Ok(Self::Zigbuild),
+            "cross" => Ok(Self::Cross),
+            other => Err(format!(
+                "unsupported build backend `{other}`; expected `zigbuild` or `cross`"
+            )),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct BuildConfig {
     pub project_root: PathBuf,
     pub target: String,
+    pub backend: BuildBackend,
 }
 
 impl BuildConfig {
@@ -26,6 +68,7 @@ impl BuildConfig {
         Self {
             project_root: project_root.into(),
             target: LINUX_MUSL_TARGET.to_string(),
+            backend: BuildBackend::default(),
         }
     }
 
@@ -39,12 +82,18 @@ impl BuildConfig {
         self.target = target.into();
         self
     }
+
+    pub fn with_backend(mut self, backend: BuildBackend) -> Self {
+        self.backend = backend;
+        self
+    }
 }
 
 #[derive(Clone, Debug)]
 pub struct ReleaseConfig {
     pub project_root: PathBuf,
     pub target: String,
+    pub backend: BuildBackend,
     pub dist_dir: PathBuf,
     pub package_name: Option<String>,
     pub package_version: Option<String>,
@@ -60,6 +109,7 @@ impl ReleaseConfig {
         Self {
             project_root,
             target: LINUX_MUSL_TARGET.to_string(),
+            backend: BuildBackend::default(),
             dist_dir,
             package_name: None,
             package_version: None,
@@ -78,11 +128,17 @@ impl ReleaseConfig {
         BuildConfig {
             project_root: self.project_root.clone(),
             target: self.target.clone(),
+            backend: self.backend,
         }
     }
 
     pub fn with_target(mut self, target: impl Into<String>) -> Self {
         self.target = target.into();
+        self
+    }
+
+    pub fn with_backend(mut self, backend: BuildBackend) -> Self {
+        self.backend = backend;
         self
     }
 

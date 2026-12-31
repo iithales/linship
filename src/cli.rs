@@ -3,7 +3,9 @@ use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
 
-use crate::{BuildConfig, LINUX_MUSL_TARGET, ReleaseConfig, build_linux, package_linux};
+use crate::{
+    BuildBackend, BuildConfig, LINUX_MUSL_TARGET, ReleaseConfig, build_linux, package_linux,
+};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -39,6 +41,10 @@ pub struct BuildArgs {
     /// Target triple to build.
     #[arg(long, default_value = LINUX_MUSL_TARGET)]
     pub target: String,
+
+    /// Cross-compilation backend (`zigbuild` or `cross`).
+    #[arg(long, default_value = "zigbuild")]
+    pub backend: BuildBackend,
 }
 
 #[derive(Debug, Args)]
@@ -128,7 +134,7 @@ pub fn run(cli: Cli) -> Result<(), String> {
                 Some(dir) => BuildConfig::new(dir),
                 None => BuildConfig::current_dir()?,
             };
-            config = config.with_target(args.target);
+            config = config.with_target(args.target).with_backend(args.backend);
             build_linux(&config)
         }
         Command::Package(args) => {
@@ -178,5 +184,25 @@ mod tests {
         let args = normalize_args(["linship", "package"]);
         let cli = Cli::try_parse_from(args).expect("parse direct args");
         assert!(matches!(cli.command, Command::Package(_)));
+    }
+
+    #[test]
+    fn parses_build_backend_flag() {
+        let args = normalize_args([
+            "linship",
+            "build",
+            "--target",
+            "aarch64-unknown-linux-musl",
+            "--backend",
+            "cross",
+        ]);
+        let cli = Cli::try_parse_from(args).expect("parse build backend flag");
+        match cli.command {
+            Command::Build(build) => {
+                assert_eq!("aarch64-unknown-linux-musl", build.target);
+                assert_eq!(crate::BuildBackend::Cross, build.backend);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
     }
 }
