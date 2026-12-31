@@ -1,12 +1,13 @@
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand};
 
 use crate::deploy::{
     DEFAULT_CONFIG_FILE, DEFAULT_UPLOAD_CONCURRENCY, LinshipConfig, SshConnectOptions, UploadPlan,
-    execute_upload_batch, plan_host_upload, validate_upload_plans,
+    execute_upload_batch_with_options, plan_host_upload, validate_upload_plans,
 };
 use crate::{
     BuildBackend, BuildConfig, LINUX_MUSL_TARGET, ReleaseConfig, build_linux, package_linux,
@@ -39,6 +40,14 @@ dist_dir = "dist"
 # bin_name = "my-app"
 # Additional files to include inside the release archive (relative paths are preserved).
 # include_files = ["config/default.toml"]
+
+# Optional global SSH transport defaults (can also be overridden per host).
+# [deploy]
+# connect_timeout_secs = 20
+# inactivity_timeout_secs = 60
+# keepalive_interval_secs = 15   # set to 0 to disable SSH keepalives
+# keepalive_max = 3
+# known_hosts = "~/.ssh/known_hosts"
 
 # Define jump hosts and deployment targets below.
 # Jump hosts can authenticate with SSH keys OR passwords.
@@ -193,6 +202,14 @@ pub struct UploadArgs {
     #[arg(long, default_value_t = DEFAULT_UPLOAD_CONCURRENCY)]
     pub concurrency: usize,
 
+    /// Custom OpenSSH known_hosts file path (overrides `[deploy].known_hosts`).
+    #[arg(long)]
+    pub known_hosts: Option<PathBuf>,
+
+    /// SSH connection timeout in seconds (overrides `[deploy].connect_timeout_secs`).
+    #[arg(long)]
+    pub connect_timeout: Option<u64>,
+
     /// Specific host names to upload to (defaults to all hosts defining `local_file`, or all with `remote_dir` when `--file` is set).
     pub hosts: Vec<String>,
 }
@@ -262,6 +279,14 @@ pub struct ReleaseArgs {
     /// Maximum number of distinct hosts to upload to concurrently (forced to 1 for interactive password prompts).
     #[arg(long, default_value_t = DEFAULT_UPLOAD_CONCURRENCY)]
     pub concurrency: usize,
+
+    /// Custom OpenSSH known_hosts file path (overrides `[deploy].known_hosts`).
+    #[arg(long)]
+    pub known_hosts: Option<PathBuf>,
+
+    /// SSH connection timeout in seconds (overrides `[deploy].connect_timeout_secs`).
+    #[arg(long)]
+    pub connect_timeout: Option<u64>,
 
     /// Specific host names to upload to when `--upload` is enabled.
     #[arg(long = "host")]
@@ -642,7 +667,13 @@ fn run_release(args: ReleaseArgs) -> Result<(), String> {
         })?;
         let hosts = select_upload_hosts(cfg, &args.hosts, true)?;
         let upload_plans = build_release_upload_plans(cfg, &hosts, &artifacts)?;
-        execute_upload_plans(cfg, &upload_plans, args.concurrency)?;
+        execute_upload_plans(
+            cfg,
+            &upload_plans,
+            args.concurrency,
+            args.known_hosts.as_deref(),
+            args.connect_timeout,
+        )?;
     }
 
     Ok(())
@@ -772,22 +803,62 @@ fn run_upload(args: UploadArgs) -> Result<(), String> {
         return Ok(());
     }
 
-    execute_upload_plans(&config, &plans, args.concurrency)
+    execute_upload_plans(
+        &config,
+        &plans,
+        args.concurrency,
+        args.known_hosts.as_deref(),
+        args.connect_timeout,
+    )
+}
+
+pub fn resolve_cli_ssh_options(
+    config: &LinshipConfig,
+    host_name: Option<&str>,
+    cli_known_hosts: Option<&Path>,
+    cli_connect_timeout: Option<u64>,
+) -> Result<SshConnectOptions, String> {
+    if cli_connect_timeout == Some(0) {
+        return Err("`--connect-timeout` must be greater than 0 seconds".to_string());
+    }
+
+    let mut options = config.ssh_connect_options(host_name);
+    if let Some(known_hosts) = cli_known_hosts {
+        options.known_hosts_path = Some(known_hosts.to_path_buf());
+    }
+    if let Some(secs) = cli_connect_timeout {
+        options.connect_timeout = Duration::from_secs(secs);
+    }
+    Ok(options)
 }
 
 fn execute_upload_plans(
     config: &LinshipConfig,
     plans: &[UploadPlan],
     concurrency: usize,
+    cli_known_hosts: Option<&Path>,
+    cli_connect_timeout: Option<u64>,
 ) -> Result<(), String> {
+    if cli_connect_timeout == Some(0) {
+        return Err("`--connect-timeout` must be greater than 0 seconds".to_string());
+    }
+
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .map_err(|error| format!("failed to initialize async runtime: {error}"))?;
-    let options = SshConnectOptions::default();
 
     runtime.block_on(async {
-        let outcomes = execute_upload_batch(config, plans, &options, concurrency).await?;
+        let outcomes = execute_upload_batch_with_options(
+            config,
+            plans,
+            |host| {
+                resolve_cli_ssh_options(config, Some(host), cli_known_hosts, cli_connect_timeout)
+                    .expect("validated connect timeout")
+            },
+            concurrency,
+        )
+        .await?;
         for outcome in outcomes {
             println!(
                 "Uploaded {}: {} -> {} ({} bytes)",
@@ -811,7 +882,8 @@ mod tests {
 
     use super::{
         Cli, Command, build_release_upload_plans, build_upload_plans, init_config_file,
-        normalize_args, render_upload_plan, resolve_build_config, resolve_release_plan, run,
+        normalize_args, render_upload_plan, resolve_build_config, resolve_cli_ssh_options,
+        resolve_release_plan, run,
     };
     use crate::BuildBackend;
     use crate::deploy::LinshipConfig;
@@ -1111,5 +1183,42 @@ cargo_args = ["--locked"]
         assert_eq!(build_cfg.cargo_args, vec!["--locked"]);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_ssh_flags_override_config_defaults() {
+        use std::path::Path;
+        use std::time::Duration;
+
+        let config = LinshipConfig::parse_str(
+            r#"
+[deploy]
+connect_timeout_secs = 25
+keepalive_interval_secs = 10
+known_hosts = "config_known_hosts"
+
+[hosts.prod]
+host = "10.0.0.1"
+user = "deploy"
+"#,
+            PathBuf::from("/tmp/proj"),
+        )
+        .unwrap();
+
+        let opts = resolve_cli_ssh_options(
+            &config,
+            Some("prod"),
+            Some(Path::new("/custom/known_hosts")),
+            Some(45),
+        )
+        .unwrap();
+        assert_eq!(opts.connect_timeout, Duration::from_secs(45));
+        assert_eq!(opts.keepalive_interval, Some(Duration::from_secs(10)));
+        assert_eq!(
+            opts.known_hosts_path,
+            Some(PathBuf::from("/custom/known_hosts"))
+        );
+
+        assert!(resolve_cli_ssh_options(&config, Some("prod"), None, Some(0)).is_err());
     }
 }

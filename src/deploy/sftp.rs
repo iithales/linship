@@ -250,6 +250,18 @@ pub async fn execute_upload_batch(
     options: &SshConnectOptions,
     max_concurrency: usize,
 ) -> Result<Vec<UploadOutcome>, String> {
+    execute_upload_batch_with_options(config, plans, |_| options.clone(), max_concurrency).await
+}
+
+pub async fn execute_upload_batch_with_options<F>(
+    config: &LinshipConfig,
+    plans: &[UploadPlan],
+    mut resolve_options: F,
+    max_concurrency: usize,
+) -> Result<Vec<UploadOutcome>, String>
+where
+    F: FnMut(&str) -> SshConnectOptions,
+{
     if plans.is_empty() {
         return Ok(Vec::new());
     }
@@ -257,7 +269,15 @@ pub async fn execute_upload_batch(
     validate_upload_plans(plans)?;
 
     let groups = group_plans_by_host(plans);
-    let effective_concurrency = if batch_requires_interactive_prompt(plans, options) {
+    let group_options: Vec<SshConnectOptions> = groups
+        .iter()
+        .map(|group| resolve_options(&group[0].host_name))
+        .collect();
+    let any_interactive = groups
+        .iter()
+        .zip(group_options.iter())
+        .any(|(group, opts)| batch_requires_interactive_prompt(group, opts));
+    let effective_concurrency = if any_interactive {
         1
     } else {
         max_concurrency.max(1)
@@ -265,8 +285,8 @@ pub async fn execute_upload_batch(
 
     if effective_concurrency == 1 || groups.len() <= 1 {
         let mut outcomes = Vec::with_capacity(plans.len());
-        for group in &groups {
-            let mut host_outcomes = upload_host_plans(config, group, options).await?;
+        for (group, opts) in groups.iter().zip(group_options.iter()) {
+            let mut host_outcomes = upload_host_plans(config, group, opts).await?;
             outcomes.append(&mut host_outcomes);
         }
         return Ok(outcomes);
@@ -275,10 +295,9 @@ pub async fn execute_upload_batch(
     let semaphore = Arc::new(Semaphore::new(effective_concurrency));
     let mut join_set = JoinSet::new();
 
-    for (idx, group) in groups.into_iter().enumerate() {
+    for (idx, (group, opts)) in groups.into_iter().zip(group_options).enumerate() {
         let host_name = group[0].host_name.clone();
         let cfg = config.clone();
-        let opts = options.clone();
         let sem = Arc::clone(&semaphore);
 
         join_set.spawn(async move {

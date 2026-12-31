@@ -4,15 +4,15 @@ pub mod sftp;
 pub mod ssh;
 
 pub use config::{
-    BuildSection, DEFAULT_CONFIG_FILE, DeployHostConfig, HostKeyPolicy, LinshipConfig,
-    PackageSection, PortValue, ResolvedAuth, ResolvedHop, normalize_remote_dir,
+    BuildSection, DEFAULT_CONFIG_FILE, DeployHostConfig, DeploySection, HostKeyPolicy,
+    LinshipConfig, PackageSection, PortValue, ResolvedAuth, ResolvedHop, normalize_remote_dir,
     normalize_remote_file_path,
 };
 pub use known_hosts::{default_known_hosts_path, verify_host_key};
 pub use sftp::{
     DEFAULT_UPLOAD_CONCURRENCY, UploadOutcome, UploadPlan, ensure_remote_dir, execute_upload_batch,
-    group_plans_by_host, plan_host_upload, remote_dir_ancestors, upload_host, upload_host_plans,
-    upload_over_connection, upload_plans_over_connection, upload_via_sftp_session,
-    validate_upload_plans,
+    execute_upload_batch_with_options, group_plans_by_host, plan_host_upload, remote_dir_ancestors,
+    upload_host, upload_host_plans, upload_over_connection, upload_plans_over_connection,
+    upload_via_sftp_session, validate_upload_plans,
 };
 pub use ssh::{SshConnectOptions, SshConnection, connect_hops, connect_host};

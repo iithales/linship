@@ -122,6 +122,14 @@ dist_dir = "dist"
 # bin_name = "my-app"
 # include_files = ["config/default.toml"]
 
+# Optional SSH transport settings (also overridable per host or via --known-hosts / --connect-timeout)
+# [deploy]
+# connect_timeout_secs = 20
+# inactivity_timeout_secs = 60
+# keepalive_interval_secs = 15   # 0 disables keepalive
+# keepalive_max = 3
+# known_hosts = "~/.ssh/known_hosts"
+
 [hosts.jump-bastion]
 host = "10.0.0.1"
 user = "root"

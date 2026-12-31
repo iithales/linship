@@ -3,10 +3,12 @@ use std::env;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
 use crate::BuildBackend;
+use crate::deploy::ssh::{SshConnectOptions, expand_tilde_path};
 
 pub const DEFAULT_CONFIG_FILE: &str = "linship.toml";
 
@@ -64,6 +66,16 @@ pub struct PackageSection {
     pub include_files: Vec<PathBuf>,
 }
 
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeploySection {
+    pub connect_timeout_secs: Option<u64>,
+    pub inactivity_timeout_secs: Option<u64>,
+    pub keepalive_interval_secs: Option<u64>,
+    pub keepalive_max: Option<usize>,
+    pub known_hosts: Option<PathBuf>,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(untagged)]
 pub enum PortValue {
@@ -108,6 +120,11 @@ pub struct DeployHostConfig {
     pub proxy_jumps: Vec<String>,
     #[serde(default)]
     pub host_key_checking: HostKeyPolicy,
+    pub connect_timeout_secs: Option<u64>,
+    pub inactivity_timeout_secs: Option<u64>,
+    pub keepalive_interval_secs: Option<u64>,
+    pub keepalive_max: Option<usize>,
+    pub known_hosts: Option<PathBuf>,
 }
 
 impl fmt::Debug for DeployHostConfig {
@@ -128,6 +145,11 @@ impl fmt::Debug for DeployHostConfig {
             .field("proxy_jump", &self.proxy_jump)
             .field("proxy_jumps", &self.proxy_jumps)
             .field("host_key_checking", &self.host_key_checking)
+            .field("connect_timeout_secs", &self.connect_timeout_secs)
+            .field("inactivity_timeout_secs", &self.inactivity_timeout_secs)
+            .field("keepalive_interval_secs", &self.keepalive_interval_secs)
+            .field("keepalive_max", &self.keepalive_max)
+            .field("known_hosts", &self.known_hosts)
             .finish()
     }
 }
@@ -297,6 +319,8 @@ pub struct LinshipConfig {
     #[serde(default)]
     pub package: PackageSection,
     #[serde(default)]
+    pub deploy: DeploySection,
+    #[serde(default)]
     pub hosts: BTreeMap<String, DeployHostConfig>,
     #[serde(skip)]
     pub base_dir: PathBuf,
@@ -339,6 +363,13 @@ impl LinshipConfig {
         {
             return Err("`[build].bin` cannot be empty".to_string());
         }
+
+        validate_ssh_timeouts(
+            "[deploy]",
+            self.deploy.connect_timeout_secs,
+            self.deploy.inactivity_timeout_secs,
+            self.deploy.keepalive_max,
+        )?;
 
         for (name, host) in &self.hosts {
             if host.host.trim().is_empty() {
@@ -384,10 +415,45 @@ impl LinshipConfig {
                 normalize_remote_dir(remote_dir).map_err(|err| format!("host `{name}`: {err}"))?;
             }
 
+            validate_ssh_timeouts(
+                &format!("host `{name}`"),
+                host.connect_timeout_secs,
+                host.inactivity_timeout_secs,
+                host.keepalive_max,
+            )?;
+
             self.resolve_proxy_names(name)?;
         }
 
         Ok(())
+    }
+
+    pub fn ssh_connect_options(&self, host_name: Option<&str>) -> SshConnectOptions {
+        let mut options = SshConnectOptions::default();
+
+        apply_ssh_settings(
+            &mut options,
+            &self.base_dir,
+            self.deploy.connect_timeout_secs,
+            self.deploy.inactivity_timeout_secs,
+            self.deploy.keepalive_interval_secs,
+            self.deploy.keepalive_max,
+            self.deploy.known_hosts.as_deref(),
+        );
+
+        if let Some(host) = host_name.and_then(|name| self.hosts.get(name)) {
+            apply_ssh_settings(
+                &mut options,
+                &self.base_dir,
+                host.connect_timeout_secs,
+                host.inactivity_timeout_secs,
+                host.keepalive_interval_secs,
+                host.keepalive_max,
+                host.known_hosts.as_deref(),
+            );
+        }
+
+        options
     }
 
     pub fn hosts_with_local_file(&self) -> Vec<String> {
@@ -510,6 +576,60 @@ impl LinshipConfig {
 
         seen.remove(host_name);
         Ok(())
+    }
+}
+
+fn validate_ssh_timeouts(
+    scope: &str,
+    connect_timeout_secs: Option<u64>,
+    inactivity_timeout_secs: Option<u64>,
+    keepalive_max: Option<usize>,
+) -> Result<(), String> {
+    if connect_timeout_secs == Some(0) {
+        return Err(format!("{scope}: `connect_timeout_secs` must be > 0"));
+    }
+    if inactivity_timeout_secs == Some(0) {
+        return Err(format!("{scope}: `inactivity_timeout_secs` must be > 0"));
+    }
+    if keepalive_max == Some(0) {
+        return Err(format!("{scope}: `keepalive_max` must be > 0"));
+    }
+    Ok(())
+}
+
+fn apply_ssh_settings(
+    options: &mut SshConnectOptions,
+    base_dir: &Path,
+    connect_timeout_secs: Option<u64>,
+    inactivity_timeout_secs: Option<u64>,
+    keepalive_interval_secs: Option<u64>,
+    keepalive_max: Option<usize>,
+    known_hosts: Option<&Path>,
+) {
+    if let Some(secs) = connect_timeout_secs {
+        options.connect_timeout = Duration::from_secs(secs);
+    }
+    if let Some(secs) = inactivity_timeout_secs {
+        options.inactivity_timeout = Duration::from_secs(secs);
+    }
+    if let Some(secs) = keepalive_interval_secs {
+        options.keepalive_interval = if secs == 0 {
+            None
+        } else {
+            Some(Duration::from_secs(secs))
+        };
+    }
+    if let Some(max) = keepalive_max {
+        options.keepalive_max = max;
+    }
+    if let Some(path) = known_hosts {
+        let expanded = expand_tilde_path(path);
+        let resolved = if expanded != path || expanded.is_absolute() {
+            expanded
+        } else {
+            base_dir.join(expanded)
+        };
+        options.known_hosts_path = Some(resolved);
     }
 }
 
@@ -820,5 +940,62 @@ local_file = "from-config.tar.gz"
                 "expected `{expected}` in error for:\n{toml}\ngot: {err}"
             );
         }
+    }
+
+    #[test]
+    fn resolves_ssh_keepalive_timeouts_and_known_hosts_with_host_overrides() {
+        use std::time::Duration;
+
+        let config = LinshipConfig::parse_str(
+            r#"
+[deploy]
+connect_timeout_secs = 30
+inactivity_timeout_secs = 120
+keepalive_interval_secs = 20
+keepalive_max = 5
+known_hosts = "ssh/known_hosts"
+
+[hosts.default-host]
+host = "10.0.0.1"
+user = "deploy"
+
+[hosts.custom-host]
+host = "10.0.0.2"
+user = "deploy"
+connect_timeout_secs = 10
+keepalive_interval_secs = 0
+known_hosts = "/etc/ssh/custom_known_hosts"
+"#,
+            PathBuf::from("/workspace/project"),
+        )
+        .unwrap();
+
+        let default_opts = config.ssh_connect_options(Some("default-host"));
+        assert_eq!(default_opts.connect_timeout, Duration::from_secs(30));
+        assert_eq!(default_opts.inactivity_timeout, Duration::from_secs(120));
+        assert_eq!(
+            default_opts.keepalive_interval,
+            Some(Duration::from_secs(20))
+        );
+        assert_eq!(default_opts.keepalive_max, 5);
+        assert_eq!(
+            default_opts.known_hosts_path,
+            Some(PathBuf::from("/workspace/project/ssh/known_hosts"))
+        );
+
+        let custom_opts = config.ssh_connect_options(Some("custom-host"));
+        assert_eq!(custom_opts.connect_timeout, Duration::from_secs(10));
+        assert_eq!(custom_opts.inactivity_timeout, Duration::from_secs(120));
+        assert_eq!(custom_opts.keepalive_interval, None);
+        assert_eq!(custom_opts.keepalive_max, 5);
+        assert_eq!(
+            custom_opts.known_hosts_path,
+            Some(PathBuf::from("/etc/ssh/custom_known_hosts"))
+        );
+
+        let zero_err =
+            LinshipConfig::parse_str("[deploy]\nconnect_timeout_secs = 0", PathBuf::from("."))
+                .unwrap_err();
+        assert!(zero_err.contains("connect_timeout_secs"));
     }
 }

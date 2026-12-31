@@ -12,11 +12,13 @@ use zeroize::Zeroizing;
 use crate::deploy::config::{HostKeyPolicy, LinshipConfig, ResolvedHop};
 use crate::deploy::known_hosts::{default_known_hosts_path, user_home_dir, verify_host_key};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SshConnectOptions {
     pub known_hosts_path: Option<PathBuf>,
     pub connect_timeout: Duration,
     pub inactivity_timeout: Duration,
+    pub keepalive_interval: Option<Duration>,
+    pub keepalive_max: usize,
     pub interactive_password: bool,
     pub use_ssh_agent: bool,
 }
@@ -27,6 +29,8 @@ impl Default for SshConnectOptions {
             known_hosts_path: None,
             connect_timeout: Duration::from_secs(20),
             inactivity_timeout: Duration::from_secs(60),
+            keepalive_interval: Some(Duration::from_secs(15)),
+            keepalive_max: 3,
             interactive_password: true,
             use_ssh_agent: true,
         }
@@ -133,12 +137,14 @@ pub async fn connect_hops(
     }
 
     let known_hosts_path = match &options.known_hosts_path {
-        Some(path) => path.clone(),
+        Some(path) => expand_tilde_path(path),
         None => default_known_hosts_path()?,
     };
 
     let client_cfg = Arc::new(Config {
         inactivity_timeout: Some(options.inactivity_timeout),
+        keepalive_interval: options.keepalive_interval,
+        keepalive_max: options.keepalive_max,
         preferred: Preferred::default(),
         ..Config::default()
     });
@@ -595,18 +601,22 @@ fn auth_succeeded(result: &AuthResult) -> bool {
     matches!(result, AuthResult::Success)
 }
 
-fn resolve_key_path(path: &Path, base_dir: &Path) -> PathBuf {
+pub(crate) fn expand_tilde_path(path: &Path) -> PathBuf {
     if let Some(raw) = path.to_str()
         && let Some(stripped) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\"))
         && let Some(home) = user_home_dir()
     {
         return home.join(stripped);
     }
+    path.to_path_buf()
+}
 
-    if path.is_absolute() {
-        path.to_path_buf()
+fn resolve_key_path(path: &Path, base_dir: &Path) -> PathBuf {
+    let expanded = expand_tilde_path(path);
+    if expanded != path || expanded.is_absolute() {
+        expanded
     } else {
-        base_dir.join(path)
+        base_dir.join(expanded)
     }
 }
 
