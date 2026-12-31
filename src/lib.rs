@@ -1,19 +1,15 @@
 mod artifact;
-mod build_script;
 mod builder;
 pub mod cli;
 mod config;
-mod host;
 mod metadata;
 mod package;
 mod platforms;
 mod process;
 mod release;
 mod remote;
-mod shell;
 
 pub use artifact::BuildOutput;
-pub use build_script::{build_rs_auto, release_rs_auto};
 pub use builder::{build_linux, build_linux_with_status};
 pub use config::{
     BuildConfig, LINUX_MUSL_AARCH64_TARGET, LINUX_MUSL_TARGET, LINUX_MUSL_X86_64_TARGET,

@@ -34,7 +34,6 @@ pub(crate) fn build_linux_from_unix(config: &BuildConfig) -> Result<i32, String>
     println!("Building Linux musl target.");
     let status = Command::new(&cargo)
         .current_dir(&config.project_root)
-        .env("XBUILD_FROM_BUILD_RS", "1")
         .args(["zigbuild", "--target", &config.target, "--release"])
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
