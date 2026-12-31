@@ -53,6 +53,15 @@ pub(crate) fn build_command_spec(config: &BuildConfig, tooling: &BuildTooling) -
                 "--release".to_string(),
             ],
         ),
+        BuildBackend::Cargo => (
+            tooling.cargo.clone(),
+            vec![
+                "build".to_string(),
+                "--target".to_string(),
+                config.target.clone(),
+                "--release".to_string(),
+            ],
+        ),
     };
 
     if let Some(package) = config
@@ -147,6 +156,14 @@ pub fn build_linux_with_status(config: &BuildConfig) -> Result<i32, String> {
                 &["--version"],
                 "Install it with `cargo install --locked cross` (requires Docker or Podman) or set LINSHIP_CROSS.",
             )?;
+        }
+        BuildBackend::Cargo => {
+            run_required(
+                &tooling.cargo,
+                &["--version"],
+                "Install Rust via https://rustup.rs or set LINSHIP_CARGO.",
+            )?;
+            ensure_rust_target(&tooling.rustup, &config.target)?;
         }
     }
 
@@ -253,7 +270,37 @@ mod tests {
             BuildBackend::Cross,
             "CROSS".parse::<BuildBackend>().unwrap()
         );
+        assert_eq!(
+            BuildBackend::Cargo,
+            "cargo".parse::<BuildBackend>().unwrap()
+        );
         assert!("unknown".parse::<BuildBackend>().is_err());
+    }
+
+    #[test]
+    fn prepares_native_cargo_command_when_selected() {
+        let config = BuildConfig::new("/tmp/demo")
+            .with_backend(BuildBackend::Cargo)
+            .with_strip(true);
+        let spec = build_command_spec(&config, &fake_tooling());
+
+        assert_eq!("cargo", spec.program);
+        assert_eq!(
+            vec![
+                "build",
+                "--target",
+                "x86_64-unknown-linux-musl",
+                "--release"
+            ],
+            spec.args
+        );
+        assert_eq!(
+            vec![(
+                "CARGO_PROFILE_RELEASE_STRIP".to_string(),
+                "symbols".to_string()
+            )],
+            spec.env
+        );
     }
 
     #[test]

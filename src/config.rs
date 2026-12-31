@@ -25,6 +25,7 @@ pub enum BuildBackend {
     #[default]
     Zigbuild,
     Cross,
+    Cargo,
 }
 
 impl BuildBackend {
@@ -32,6 +33,7 @@ impl BuildBackend {
         match self {
             Self::Zigbuild => "zigbuild",
             Self::Cross => "cross",
+            Self::Cargo => "cargo",
         }
     }
 }
@@ -49,8 +51,9 @@ impl FromStr for BuildBackend {
         match value.trim().to_ascii_lowercase().as_str() {
             "zigbuild" => Ok(Self::Zigbuild),
             "cross" => Ok(Self::Cross),
+            "cargo" => Ok(Self::Cargo),
             other => Err(format!(
-                "unsupported build backend `{other}`; expected `zigbuild` or `cross`"
+                "unsupported build backend `{other}`; expected `zigbuild`, `cross`, or `cargo`"
             )),
         }
     }

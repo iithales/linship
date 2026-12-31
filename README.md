@@ -50,7 +50,9 @@ cargo install --locked cargo-zigbuild
 `linship` automatically runs `rustup target add <target>` when needed.
 If a project has complex Linux-only C dependencies, install `cross`
 (`cargo install --locked cross`, requires Docker or Podman) and pass
-`--backend cross`.
+`--backend cross`. When already building natively on Linux with `musl-tools`
+installed, you can pass `--backend cargo` to invoke `cargo build` directly
+without Zig or Docker.
 
 ## Quick Start
 
@@ -80,7 +82,7 @@ linship release --upload
 | :--- | :--- |
 | `linship init [--path <file>] [--force]` | Scaffold a commented `linship.toml`. |
 | `linship doctor [--config <file>] [--backend <backend>]` | Check local cross-compilation toolchain, Rust targets, and `linship.toml` health. |
-| `linship build [--target <triple>] [--backend zigbuild\|cross] [-p <pkg>] [--bin <name>] [--features <list>] [--strip]` | Cross-compile a Linux `musl` binary (supports workspace packages, features, and symbol stripping). |
+| `linship build [--target <triple>] [--backend zigbuild\|cross\|cargo] [-p <pkg>] [--bin <name>] [--features <list>] [--strip]` | Cross-compile a Linux `musl` binary (supports workspace packages, features, and symbol stripping). |
 | `linship package [--target <triple>...] [--dist-dir <dir>] [-p <pkg>] [--bin <name>] [--include <path>]` | Stream binary and docs/config files or directories into `.tar.gz` + `.sha256` + `.json` (multi-arch supported). |
 | `linship upload [--config <file>] [--file <path>] [--remote-dir <dir>] [--dry-run] [hosts...]` | Upload files over native SSH/SFTP (with multi-hop jump host support). |
 | `linship release [--target <triple>...] [--backend ...] [--upload] [--upload-binary] [--host <name>...] [--dry-run]` | End-to-end build, package (multi-arch supported), and optional upload. |
@@ -109,7 +111,7 @@ dist/
 ```toml
 [build]
 targets = ["x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"]
-backend = "zigbuild" # or "cross"
+backend = "zigbuild" # "zigbuild" | "cross" | "cargo"
 # package = "my-workspace-crate"
 # bin = "my-app"
 # features = ["prod"]

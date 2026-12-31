@@ -23,7 +23,7 @@ pub const STARTER_LINSHIP_TOML: &str = r#"# linship configuration — cross-plat
 [build]
 # Target triples built by `linship release` when `--target` is not passed.
 targets = ["x86_64-unknown-linux-musl"]
-# Cross-compilation backend: "zigbuild" (default, native on Win/Mac/Linux) or "cross" (Docker).
+# Cross-compilation backend: "zigbuild" (default, native on Win/Mac/Linux), "cross" (Docker), or "cargo" (native Linux).
 backend = "zigbuild"
 # Workspace package name (equivalent to `cargo --package <name>`).
 # package = "my-app"
@@ -125,7 +125,7 @@ pub struct BuildArgs {
     #[arg(long)]
     pub target: Option<String>,
 
-    /// Cross-compilation backend (`zigbuild` or `cross`).
+    /// Cross-compilation backend (`zigbuild`, `cross`, or `cargo`).
     #[arg(long)]
     pub backend: Option<BuildBackend>,
 
@@ -241,7 +241,7 @@ pub struct ReleaseArgs {
     #[arg(long = "target")]
     pub targets: Vec<String>,
 
-    /// Cross-compilation backend (`zigbuild` or `cross`).
+    /// Cross-compilation backend (`zigbuild`, `cross`, or `cargo`).
     #[arg(long)]
     pub backend: Option<BuildBackend>,
 
@@ -339,7 +339,7 @@ pub struct DoctorArgs {
     #[arg(short, long)]
     pub config: Option<PathBuf>,
 
-    /// Cross-compilation backend to verify (`zigbuild` or `cross`).
+    /// Cross-compilation backend to verify (`zigbuild`, `cross`, or `cargo`).
     #[arg(long)]
     pub backend: Option<BuildBackend>,
 }
@@ -976,6 +976,16 @@ pub fn collect_doctor_report(args: &DoctorArgs) -> Result<DoctorReport, String> 
                 true,
                 "Install it with `cargo install --locked cross` (requires Docker or Podman) or set LINSHIP_CROSS.",
             ));
+        }
+        BuildBackend::Cargo => {
+            checks.push(probe_tool(
+                "rustup",
+                &tooling.rustup,
+                &["--version"],
+                true,
+                "Install rustup via https://rustup.rs or set LINSHIP_RUSTUP.",
+            ));
+            checks.extend(probe_rustup_targets(&tooling.rustup, &targets));
         }
     }
 
