@@ -1,4 +1,5 @@
 use std::ffi::OsString;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use clap::{Args, Parser, Subcommand};
@@ -9,7 +10,50 @@ use crate::deploy::{
 };
 use crate::{
     BuildBackend, BuildConfig, LINUX_MUSL_TARGET, ReleaseConfig, build_linux, package_linux,
+    release_linux, release_linux_targets,
 };
+
+pub const STARTER_LINSHIP_TOML: &str = r#"# linship configuration — cross-platform Linux musl build, package & SSH/SFTP deploy
+
+[build]
+# Target triples built by `linship release` when `--target` is not passed.
+targets = ["x86_64-unknown-linux-musl"]
+# Cross-compilation backend: "zigbuild" (default, native on Win/Mac/Linux) or "cross" (Docker).
+backend = "zigbuild"
+
+[package]
+# Output directory for release archives, checksums, and manifests.
+dist_dir = "dist"
+# Explicit binary name when the Cargo package defines multiple binaries.
+# bin_name = "my-app"
+# Additional files to include inside the release archive (relative paths are preserved).
+# include_files = ["config/default.toml"]
+
+# Define jump hosts and deployment targets below.
+# Jump hosts can authenticate with SSH keys OR passwords.
+[hosts.jump-bastion]
+host = "10.0.0.1"
+user = "root"
+port = 22
+# identity_file = "~/.ssh/id_ed25519"
+# password_env = "BASTION_SSH_PASSWORD"
+host_key_checking = "accept-new"
+
+[hosts.prod]
+host = "10.0.0.10"
+user = "deploy"
+port = 22
+# Prefer identity_file or password_env instead of plaintext passwords.
+# identity_file = "~/.ssh/id_ed25519"
+password_env = "PROD_SSH_PASSWORD"
+# prompt_password = true
+remote_dir = "/srv/app"
+# Optional for `linship release --upload` (defaults to the produced archive/binary).
+# local_file = "dist/my-app-v0.1.0-x86_64-unknown-linux-musl.tar.gz"
+proxy_jump = "jump-bastion"
+# For multiple jump hosts, use: proxy_jumps = ["jump-a", "jump-b"]
+host_key_checking = "accept-new"
+"#;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -42,13 +86,17 @@ pub struct BuildArgs {
     #[arg(long)]
     pub project_dir: Option<PathBuf>,
 
-    /// Target triple to build.
-    #[arg(long, default_value = LINUX_MUSL_TARGET)]
-    pub target: String,
+    /// Path to the configuration file (defaults to <project-dir>/linship.toml if present).
+    #[arg(short, long)]
+    pub config: Option<PathBuf>,
+
+    /// Target triple to build (defaults to first target in linship.toml or x86_64-unknown-linux-musl).
+    #[arg(long)]
+    pub target: Option<String>,
 
     /// Cross-compilation backend (`zigbuild` or `cross`).
-    #[arg(long, default_value = "zigbuild")]
-    pub backend: BuildBackend,
+    #[arg(long)]
+    pub backend: Option<BuildBackend>,
 }
 
 #[derive(Debug, Args)]
@@ -57,9 +105,13 @@ pub struct PackageArgs {
     #[arg(long)]
     pub project_dir: Option<PathBuf>,
 
+    /// Path to the configuration file (defaults to <project-dir>/linship.toml if present).
+    #[arg(short, long)]
+    pub config: Option<PathBuf>,
+
     /// Target triple to package.
-    #[arg(long, default_value = LINUX_MUSL_TARGET)]
-    pub target: String,
+    #[arg(long)]
+    pub target: Option<String>,
 
     /// Output directory for packaged artifacts.
     #[arg(long)]
@@ -102,28 +154,63 @@ pub struct ReleaseArgs {
     #[arg(long)]
     pub project_dir: Option<PathBuf>,
 
-    /// Target triple(s) to build and package.
+    /// Path to the configuration file (defaults to <project-dir>/linship.toml if present).
+    #[arg(short, long)]
+    pub config: Option<PathBuf>,
+
+    /// Target triple(s) to build and package (repeatable; defaults to linship.toml `[build].targets`).
+    #[arg(long = "target")]
+    pub targets: Vec<String>,
+
+    /// Cross-compilation backend (`zigbuild` or `cross`).
     #[arg(long)]
-    pub target: Vec<String>,
+    pub backend: Option<BuildBackend>,
 
     /// Output directory for packaged artifacts.
     #[arg(long)]
     pub dist_dir: Option<PathBuf>,
 
-    /// Upload packaged artifacts after building.
+    /// Explicit binary name when the package defines multiple binaries.
+    #[arg(long)]
+    pub bin: Option<String>,
+
+    /// Additional files to include in the release archive (repeatable).
+    #[arg(long = "include")]
+    pub include_files: Vec<PathBuf>,
+
+    /// Upload packaged artifacts after building and packaging.
     #[arg(long)]
     pub upload: bool,
+
+    /// Upload the raw Linux binary instead of the `.tar.gz` archive when `--upload` is enabled.
+    #[arg(long)]
+    pub upload_binary: bool,
+
+    /// Preview release and upload actions without executing builds or SSH uploads.
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Specific host names to upload to when `--upload` is enabled.
+    #[arg(long = "host")]
+    pub hosts: Vec<String>,
 }
 
 #[derive(Debug, Args)]
 pub struct InitArgs {
-    /// Path to write the starter configuration file.
+    /// Path to write the starter configuration file (defaults to ./linship.toml).
     #[arg(short, long)]
     pub path: Option<PathBuf>,
 
     /// Overwrite an existing configuration file.
     #[arg(long)]
     pub force: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct ResolvedReleasePlan {
+    pub release_config: ReleaseConfig,
+    pub targets: Vec<String>,
+    pub file_config: Option<LinshipConfig>,
 }
 
 /// Normalize arguments so both `linship <cmd>` and `cargo linship <cmd>` work transparently.
@@ -145,37 +232,271 @@ pub fn parse_from_env() -> Cli {
 
 pub fn run(cli: Cli) -> Result<(), String> {
     match cli.command {
-        Command::Build(args) => {
-            let mut config = match args.project_dir {
-                Some(dir) => BuildConfig::new(dir),
-                None => BuildConfig::current_dir()?,
-            };
-            config = config.with_target(args.target).with_backend(args.backend);
-            build_linux(&config)
-        }
-        Command::Package(args) => {
-            let mut config = match args.project_dir {
-                Some(dir) => ReleaseConfig::new(dir),
-                None => ReleaseConfig::current_dir()?,
-            };
-            config = config.with_target(args.target);
-            if let Some(dist_dir) = args.dist_dir {
-                config = config.with_dist_dir(dist_dir);
-            }
-            if let Some(bin) = args.bin {
-                config = config.with_bin_name(bin);
-            }
-            for include in args.include_files {
-                config = config.with_include_file(include);
-            }
-            package_linux(&config).map(|_| ())
-        }
+        Command::Build(args) => run_build(args),
+        Command::Package(args) => run_package(args),
         Command::Upload(args) => run_upload(args),
-        Command::Release(_) => {
-            Err("`linship release` is being wired in an upcoming issue".to_string())
-        }
-        Command::Init(_) => Err("`linship init` is being wired in an upcoming issue".to_string()),
+        Command::Release(args) => run_release(args),
+        Command::Init(args) => run_init(args),
     }
+}
+
+pub fn init_config_file(path: &Path, force: bool) -> Result<PathBuf, String> {
+    if path.exists() && !force {
+        return Err(format!(
+            "{} already exists; pass `--force` to overwrite",
+            path.display()
+        ));
+    }
+
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|error| {
+            format!(
+                "failed to create parent directory {}: {error}",
+                parent.display()
+            )
+        })?;
+    }
+
+    fs::write(path, STARTER_LINSHIP_TOML)
+        .map_err(|error| format!("failed to write {}: {error}", path.display()))?;
+    Ok(path.to_path_buf())
+}
+
+fn load_optional_config(
+    project_root: &Path,
+    explicit_path: Option<&Path>,
+) -> Result<Option<LinshipConfig>, String> {
+    if let Some(path) = explicit_path {
+        return LinshipConfig::from_file(path).map(Some);
+    }
+
+    let default_path = project_root.join(DEFAULT_CONFIG_FILE);
+    if default_path.is_file() {
+        LinshipConfig::from_file(&default_path).map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
+fn resolve_project_root(project_dir: Option<PathBuf>) -> Result<PathBuf, String> {
+    match project_dir {
+        Some(dir) => Ok(dir),
+        None => {
+            std::env::current_dir().map_err(|error| format!("failed to read current dir: {error}"))
+        }
+    }
+}
+
+fn run_build(args: BuildArgs) -> Result<(), String> {
+    let project_root = resolve_project_root(args.project_dir)?;
+    let file_config = load_optional_config(&project_root, args.config.as_deref())?;
+
+    let target = args
+        .target
+        .or_else(|| {
+            file_config
+                .as_ref()
+                .and_then(|cfg| cfg.build.targets.first().cloned())
+        })
+        .unwrap_or_else(|| LINUX_MUSL_TARGET.to_string());
+    let backend = args
+        .backend
+        .or_else(|| file_config.as_ref().and_then(|cfg| cfg.build.backend))
+        .unwrap_or_default();
+
+    let config = BuildConfig::new(project_root)
+        .with_target(target)
+        .with_backend(backend);
+    build_linux(&config)
+}
+
+fn run_package(args: PackageArgs) -> Result<(), String> {
+    let project_root = resolve_project_root(args.project_dir)?;
+    let file_config = load_optional_config(&project_root, args.config.as_deref())?;
+
+    let target = args
+        .target
+        .or_else(|| {
+            file_config
+                .as_ref()
+                .and_then(|cfg| cfg.build.targets.first().cloned())
+        })
+        .unwrap_or_else(|| LINUX_MUSL_TARGET.to_string());
+
+    let mut config = ReleaseConfig::new(&project_root).with_target(target);
+    if let Some(pkg) = file_config.as_ref().map(|cfg| &cfg.package) {
+        if let Some(dist_dir) = &pkg.dist_dir {
+            let resolved = if dist_dir.is_absolute() {
+                dist_dir.clone()
+            } else {
+                project_root.join(dist_dir)
+            };
+            config = config.with_dist_dir(resolved);
+        }
+        if let Some(bin_name) = &pkg.bin_name {
+            config = config.with_bin_name(bin_name);
+        }
+        for include in &pkg.include_files {
+            config = config.with_include_file(include);
+        }
+    }
+
+    if let Some(dist_dir) = args.dist_dir {
+        config = config.with_dist_dir(dist_dir);
+    }
+    if let Some(bin) = args.bin {
+        config = config.with_bin_name(bin);
+    }
+    for include in args.include_files {
+        config = config.with_include_file(include);
+    }
+
+    package_linux(&config).map(|_| ())
+}
+
+pub fn resolve_release_plan(args: &ReleaseArgs) -> Result<ResolvedReleasePlan, String> {
+    let project_root = resolve_project_root(args.project_dir.clone())?;
+    let file_config = load_optional_config(&project_root, args.config.as_deref())?;
+
+    let targets = if !args.targets.is_empty() {
+        args.targets.clone()
+    } else if let Some(cfg) = &file_config
+        && !cfg.build.targets.is_empty()
+    {
+        cfg.build.targets.clone()
+    } else {
+        vec![LINUX_MUSL_TARGET.to_string()]
+    };
+
+    let backend = args
+        .backend
+        .or_else(|| file_config.as_ref().and_then(|cfg| cfg.build.backend))
+        .unwrap_or_default();
+
+    let mut release_config = ReleaseConfig::new(&project_root)
+        .with_target(&targets[0])
+        .with_backend(backend);
+
+    if let Some(pkg) = file_config.as_ref().map(|cfg| &cfg.package) {
+        if let Some(dist_dir) = &pkg.dist_dir {
+            let resolved = if dist_dir.is_absolute() {
+                dist_dir.clone()
+            } else {
+                project_root.join(dist_dir)
+            };
+            release_config = release_config.with_dist_dir(resolved);
+        }
+        if let Some(bin_name) = &pkg.bin_name {
+            release_config = release_config.with_bin_name(bin_name);
+        }
+        for include in &pkg.include_files {
+            release_config = release_config.with_include_file(include);
+        }
+    }
+
+    if let Some(dist_dir) = &args.dist_dir {
+        release_config = release_config.with_dist_dir(dist_dir);
+    }
+    if let Some(bin) = &args.bin {
+        release_config = release_config.with_bin_name(bin);
+    }
+    for include in &args.include_files {
+        release_config = release_config.with_include_file(include);
+    }
+
+    Ok(ResolvedReleasePlan {
+        release_config,
+        targets,
+        file_config,
+    })
+}
+
+fn run_release(args: ReleaseArgs) -> Result<(), String> {
+    let plan = resolve_release_plan(&args)?;
+
+    if args.dry_run {
+        println!(
+            "[dry-run] release project={} backend={} targets=[{}] dist_dir={}",
+            plan.release_config.project_root.display(),
+            plan.release_config.backend,
+            plan.targets.join(", "),
+            plan.release_config.dist_dir.display()
+        );
+        if args.upload {
+            let cfg = plan.file_config.as_ref().ok_or_else(|| {
+                format!(
+                    "`--upload` requires a configuration file ({DEFAULT_CONFIG_FILE}); run `linship init` to create one"
+                )
+            })?;
+            let hosts = select_upload_hosts(cfg, &args.hosts, true)?;
+            println!(
+                "[dry-run] upload {} for {} target(s) to hosts: [{}]",
+                if args.upload_binary {
+                    "binary"
+                } else {
+                    "archive"
+                },
+                plan.targets.len(),
+                hosts.join(", ")
+            );
+        }
+        return Ok(());
+    }
+
+    let artifacts: Vec<PathBuf> = if plan.targets.len() == 1 {
+        let output = release_linux(&plan.release_config)?;
+        vec![if args.upload_binary {
+            output.build.binary_path
+        } else {
+            output.package.archive_path
+        }]
+    } else {
+        let multi = release_linux_targets(&plan.release_config, &plan.targets)?;
+        println!(
+            "Unified manifest written to {}",
+            multi.manifest_path.display()
+        );
+        multi
+            .releases
+            .into_iter()
+            .map(|release| {
+                if args.upload_binary {
+                    release.build.binary_path
+                } else {
+                    release.package.archive_path
+                }
+            })
+            .collect()
+    };
+
+    if args.upload {
+        let cfg = plan.file_config.as_ref().ok_or_else(|| {
+            format!(
+                "`--upload` requires a configuration file ({DEFAULT_CONFIG_FILE}); run `linship init` to create one"
+            )
+        })?;
+        let hosts = select_upload_hosts(cfg, &args.hosts, true)?;
+        let mut upload_plans = Vec::new();
+        for artifact in &artifacts {
+            for host in &hosts {
+                upload_plans.push(plan_host_upload(cfg, host, Some(artifact), None)?);
+            }
+        }
+        execute_upload_plans(cfg, &upload_plans)?;
+    }
+
+    Ok(())
+}
+
+fn run_init(args: InitArgs) -> Result<(), String> {
+    let path = args
+        .path
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG_FILE));
+    let written = init_config_file(&path, args.force)?;
+    println!("Created starter configuration at {}", written.display());
+    Ok(())
 }
 
 pub fn select_upload_hosts(
@@ -258,6 +579,10 @@ fn run_upload(args: UploadArgs) -> Result<(), String> {
         return Ok(());
     }
 
+    execute_upload_plans(&config, &plans)
+}
+
+fn execute_upload_plans(config: &LinshipConfig, plans: &[UploadPlan]) -> Result<(), String> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -265,9 +590,9 @@ fn run_upload(args: UploadArgs) -> Result<(), String> {
     let options = SshConnectOptions::default();
 
     runtime.block_on(async {
-        for plan in &plans {
+        for plan in plans {
             let outcome = upload_host(
-                &config,
+                config,
                 &plan.host_name,
                 Some(&plan.local_file),
                 Some(&plan.remote_dir),
@@ -294,7 +619,11 @@ mod tests {
 
     use clap::Parser;
 
-    use super::{Cli, Command, build_upload_plans, normalize_args, render_upload_plan};
+    use super::{
+        Cli, Command, build_upload_plans, init_config_file, normalize_args, render_upload_plan,
+        resolve_release_plan, run,
+    };
+    use crate::BuildBackend;
     use crate::deploy::LinshipConfig;
 
     fn temp_dir(label: &str) -> PathBuf {
@@ -343,11 +672,88 @@ mod tests {
         let cli = Cli::try_parse_from(args).expect("parse build backend flag");
         match cli.command {
             Command::Build(build) => {
-                assert_eq!("aarch64-unknown-linux-musl", build.target);
-                assert_eq!(crate::BuildBackend::Cross, build.backend);
+                assert_eq!(build.target.as_deref(), Some("aarch64-unknown-linux-musl"));
+                assert_eq!(build.backend, Some(BuildBackend::Cross));
             }
             other => panic!("unexpected command: {other:?}"),
         }
+    }
+
+    #[test]
+    fn init_writes_valid_linship_toml_and_guards_overwrite() {
+        let dir = temp_dir("init");
+        let cfg_path = dir.join("linship.toml");
+
+        init_config_file(&cfg_path, false).unwrap();
+        let parsed = LinshipConfig::from_file(&cfg_path).unwrap();
+        assert_eq!(parsed.build.targets, vec!["x86_64-unknown-linux-musl"]);
+        assert!(parsed.hosts.contains_key("jump-bastion"));
+        assert!(parsed.hosts.contains_key("prod"));
+
+        // Without --force it refuses to overwrite
+        let err = init_config_file(&cfg_path, false).unwrap_err();
+        assert!(err.contains("already exists"));
+
+        // With --force it overwrites cleanly
+        init_config_file(&cfg_path, true).unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn release_plan_merges_linship_toml_defaults_and_cli_overrides() {
+        let dir = temp_dir("release-plan");
+        let cfg_path = dir.join("linship.toml");
+        fs::write(
+            &cfg_path,
+            r#"
+[build]
+targets = ["x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"]
+backend = "cross"
+
+[package]
+dist_dir = "artifacts"
+bin_name = "demo-bin"
+include_files = ["extra.conf"]
+
+[hosts.prod]
+host = "10.0.0.2"
+user = "deploy"
+remote_dir = "/srv/demo"
+"#,
+        )
+        .unwrap();
+
+        let cli = Cli::try_parse_from([
+            "linship",
+            "release",
+            "--project-dir",
+            dir.to_str().unwrap(),
+            "--upload",
+            "--dry-run",
+        ])
+        .unwrap();
+
+        let Command::Release(release_args) = cli.command else {
+            panic!("expected release command");
+        };
+        let plan = resolve_release_plan(&release_args).unwrap();
+        assert_eq!(plan.targets.len(), 2);
+        assert_eq!(plan.release_config.backend, BuildBackend::Cross);
+        assert_eq!(plan.release_config.dist_dir, dir.join("artifacts"));
+        assert_eq!(plan.release_config.bin_name.as_deref(), Some("demo-bin"));
+        assert_eq!(
+            plan.release_config.include_files,
+            vec![PathBuf::from("extra.conf")]
+        );
+
+        // Executing --dry-run succeeds without running cargo or opening SSH connections
+        run(Cli {
+            command: Command::Release(release_args),
+        })
+        .unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
