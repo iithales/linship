@@ -19,6 +19,7 @@ path = "src/main.rs"
 [dependencies]
 clap = { version = "4", features = ["derive"] }
 flate2 = "1"
+rpassword = "8"
 russh = "0.52"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

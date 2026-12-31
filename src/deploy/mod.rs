@@ -1,5 +1,6 @@
 pub mod config;
 pub mod known_hosts;
+pub mod ssh;
 
 pub use config::{
     BuildSection, DEFAULT_CONFIG_FILE, DeployHostConfig, HostKeyPolicy, LinshipConfig,
@@ -7,3 +8,4 @@ pub use config::{
     normalize_remote_file_path,
 };
 pub use known_hosts::{default_known_hosts_path, verify_host_key};
+pub use ssh::{SshConnectOptions, SshConnection, connect_hops, connect_host};
